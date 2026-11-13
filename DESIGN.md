@@ -147,6 +147,27 @@ plan():
 - 每条线程保留 `historyTurns × 2` 条消息；裁剪时从一条 `user` 消息开始，避免上下文从半句话开始。
 - 失败不丢线程：记下 `lastError`、回调 `onError`，然后回到 idle，池子照常放行。
 
+### 5.1 两种档位
+
+- `think`（默认）：`complete()` 一次纯文本调用；历史里只有 user/assistant 文本。
+- `work`：`completeTurn()` 带工具表请求模型；模型要工具，线程执行后把结果拼回对话，再请求，直到模型给出最终答复。工具结果只活在这一轮里，不写进持久化的 `history`。
+
+工具由 `WorkspaceTools` 提供，全部以派活时给的 `cwd` 为根：
+
+| 工具 | 做什么 |
+|---|---|
+| `read_file` | 按行读文本，支持 offset/limit |
+| `write_file` | 整体写入，自动建父目录 |
+| `edit_file` | 原文替换，多处时必须 replace_all 或补上下文 |
+| `list_dir` | 两层目录树，跳过 node_modules/.git |
+| `search_files` | 内容正则 + 可选 glob，返回「路径:行号: 内容」 |
+| `run_powershell` | 在 cwd 里跑命令，返回退出码与输出 |
+
+`cwd` 省略时用 `botDir/workspace`（不存在则用 `botDir`）。路径先 `resolve` 再对最近存在的祖先做 `realpath`，所以软链接也逃不出去。敏感文件名（`.env`、`id_rsa`、`*.pem`、`credentials`…）与受保护目录（部署 `.env`、`providers/`、线程存档）一律拒绝。
+
+工具循环有步数上限（`maxSteps`，默认 8）。每步之前重新取工具表：面板把线程降级、或全局关掉 `allowWork` 后，下一步立刻不带工具，模型只能拿已知结果总结。
+
+
 「顺便接话」在线程内部也成立：同一条线程忙时收到补充，不会丢，也不会打断在途请求，只是排在下一轮。
 
 ---
@@ -189,6 +210,16 @@ plan():
 ### 7.4 为什么不用框架的 provider 模块
 
 直接 import `cortico-provider-coo` 会把这套扩展和 provider 的内部版本绑死；扩展装在被部署的 `data/extensions`，未必能解析到应用目录里的包。用 HTTP 只依赖端点的公开协议，跨版本更稳。代价是少了 provider 的模型目录、计费估算等能力——用量我们自己上报，价格由现有账本按模型算。
+
+### 7.5 工具调用协议
+
+`completeTurn()` 直接说两种协议：
+
+- Responses：请求 `tools: [{ type: "function", name, description, parameters }]` + `tool_choice: "auto"`；解析 `output` 里的 `function_call`；回传时把 assistant 文本与 `function_call` 放回 `input`，再跟 `{ type: "function_call_output", call_id, output }`。
+- Chat Completions：请求 `tools: [{ type: "function", function: {...} }]`；解析 `choices[0].message.tool_calls`；回传时 assistant 带 `tool_calls`，再跟 `{ role: "tool", tool_call_id, content }`。
+
+404/405 回退与 429/5xx 重试沿用旧逻辑。`think` 档不传 tools，走 `complete()`，行为与 0.1 一致。
+
 
 ---
 
@@ -233,20 +264,28 @@ meta:    { thread, title, input, reply } / { thread, title, error }
 | 情况 | 行为 |
 |---|---|
 | 没配 provider / 没密钥 | 工具调用报错，事件里说清楚；面板显示「端点不可用」 |
-| 模型 429 / 5xx / 断网 | 重试一次，再失败按 `threads.error` 回报 |
-| 超时 | 中止本次请求，线程回 idle，回报里带超时原因 |
+| 模型 429 / 5xx / 断网 | 重试一次，再失败按 `threads.error` 回报，类别 `http` / `network` |
+| 超时 | 中止本次请求，线程回 idle，回报类别 `timeout` |
+| 模型返回空文本、也没有工具调用 | 回报类别 `empty`，不再重试 |
+| 工具报错（越界、密钥、命令失败） | 错误原文作为工具结果回给模型，让它自己纠正；最终仍失败时回报 `tool` / `model` |
+| 工具步数超限 | 回报类别 `steps`，带「超过 N 步」 |
+| 线程被停掉 | 中止在途请求，不再回报（面板显示已停止） |
+| 面板降级 | 下一步不再带工具，模型拿已有结果总结；不中断在途请求 |
 | 池子满 | 按 `onFull` 排队或借用；工具回执里告诉主 session 排第几 |
 | 主 session 暂停（没密钥） | 事件照常落库、排队，恢复后投递 |
 | 扩展被停用 | `stop()` 先存档再中止全部线程；重新挂载接回历史 |
-| 进程重启 | 读回历史，线程全部 idle；未完成的任务不会自动重跑 |
+| 进程重启 | 读回历史，线程全部 idle、档位回到 think；未完成的任务不会自动重跑 |
 | 回报推不出去 | 记 warn，不影响线程本身 |
+
+回报事件里 `kind` 是上面这些类别之一，`profile` / `steps` / `toolCalls` 一并带上，主 session 能说清「为什么没做成」。
+
 
 ---
 
 ## 11. 面板与配置
 
-- 面板 `live`：池子读数（忙/闲/排队/上限/保底）、每条线程的状态与最近一句、排队列表、端点信息；每 2 秒拉一次 `snapshot`，可单条停掉。
-- 配置组 `world:threads`：`maxThreads`、`reserveIdle`、`onFull`、`historyTurns`、`maxTokens`、`temperature`、`timeoutSec`、`endpoint`、`model`、`apiKeyEnv`，全部热更新。
+- 面板 `live`：池子读数（忙/闲/排队/上限/保底）、work 开关与默认目录、每条线程的状态与最近一句、档位、cwd、步骤数、最近工具（✓/✗）、失败类别；每 2 秒拉一次 `snapshot`。work 线程有「降级」按钮，所有线程有「停掉」按钮。
+- 配置组 `world:threads`：`maxThreads`、`reserveIdle`、`onFull`、`allowWork`、`maxSteps`、`commandTimeoutSec`、`historyTurns`、`maxTokens`、`temperature`、`timeoutSec`、`endpoint`、`model`、`apiKeyEnv`，全部热更新。
 
 ---
 
@@ -268,20 +307,21 @@ World + 自有模型调用是唯一**不碰框架、又能真并行**的位置�
 
 现在是刻意留着的：
 
-- **线程没有工具**：不能读工作区、不能 CUA、不能搜网。它们只「想/写/答」。要动手的事仍由主 session 做。下一步如果框架把 World 的工具执行接出来，可以给线程只读工具（读文件、搜索）而不给写工具。
+- **work 档有工具，但边界很硬**：只做 cwd 内的文本读写、目录、内容搜索、PowerShell；`.env` / 密钥 / 凭据 / `providers/` 一律拒绝；没有键鼠、没有 QQ/群/上传通道。只看文本，不解析图片（`view_image` 需要多模态端点，留到以后）。
+- **think 档仍然没有工具**：默认档就是 think，纯想纯写；要动手就显式派 work。
 - **线程只看人格摘录**：`CONSTITUTION.md` / `PARTNER.md` 的前 2600 字 + 自己的历史。看不到主 session 的完整上下文——省成本，也避免「它以为自己知道」。
 - **不做跨线程记忆**：线程之间不共享上下文；需要共享的东西由主 session 写进工作区，或由 `thread_tell` 转过去。
-- **不自动重跑**：重启中断的任务不续跑，避免重复副作用。
+- **不自动重跑**：重启中断的任务不续跑，避免重复副作用；重启后工具权限也一并收回。
 - **单进程并发**：模型请求并行，CPU 侧仍是单线程事件循环；线程里不要做重 CPU 计算。
 
-可演进的方向：给线程只读工具、把「线程结果」做成可折叠的结构化摘要、按任务类型路由到不同端点/模型、在面板里支持手动派活与插话。
+可演进的方向：把「线程结果」做成可折叠的结构化摘要、按任务类型路由到不同端点/模型、在面板里支持手动派活与插话、给 work 档加只读/可写两档更细的权限。
 
 ---
 
 ## 14. 验收
 
-- 单元测试 17 项：池子规则（保底、增长、复用、排队、借用、上限、deficit）、线程状态机（完成、插话、失败、dispose、裁剪）、模型客户端（Responses、Chat 回落、401 不重试）。
-- 端到端 17 项（假 `/responses` 端点，不花 token）：启动预热保底；三件并发保持 1 闲；第四件排队并在空出来后自动接上；4 条回报；每条都上报用量；插话沿用同一线程；停线程；重启接回存档。
+- 单元测试 32 项：池子规则（保底、增长、复用、排队、借用、上限、deficit）；线程状态机（完成、插话、失败、dispose、裁剪、work 工具循环、工具报错、空回复、步数超限、面板降级）；模型客户端（Responses、Chat 回落、401 不重试、Responses 的 function_call 往返、Chat 的 tool_calls 往返、空回复分类）；work 工具（读写改、行读取、列目录、内容搜索、命令执行、越界拒绝、软链接逃逸、敏感文件、受保护目录）。
+- 端到端 25 项（假 `/responses` 端点，不花 token）：启动预热保底；三件并发保持 1 闲；第四件排队并在空出来后自动接上；4 条回报；每条都上报用量；插话沿用同一线程；停线程；重启接回存档；work 线程真读本地文件并把内容带回来；快照带档位、cwd、步骤与工具记录；读 `.env` 被工具拒绝且拒绝原文回到模型；面板把 work 线程降级为 think。
 - Cortico `dryMountWorld`：manifest、构造、4 个工具、面板、配置组、提示词文档，0 warning / 0 failure。
-- 真实 DeepSeek 端点冒烟：一次 `thread_ask`，拿到回报事件。
+- 真实 DeepSeek 端点冒烟：一次 `thread_ask`（think）与一次 `thread_ask`（work，读一个本地文件），拿到回报事件。
 - 真实扩展装载器：`loadExtensions` 把包识别为 `world`、API 6、`webUi: served`。

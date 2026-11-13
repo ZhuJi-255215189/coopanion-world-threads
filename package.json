@@ -1,7 +1,7 @@
 {
   "name": "coopanion-world-threads",
-  "version": "0.1.2",
-  "description": "Coopanion 多线程 World：让桌宠同时开几条独立的对话/任务线程，始终留一条空闲线程接新消息；一条在干活时另一条能顺便接话。",
+  "version": "0.2.0",
+  "description": "Coopanion 多线程 World：让桌宠同时开几条独立的对话/任务线程，始终留一条空闲线程接新消息；线程可选 think（只思考）或 work（在指定目录里读写文件、搜索、跑 PowerShell），并带一块可观测、可降级的面板。",
   "type": "module",
   "main": "./src/index.ts",
   "files": [
@@ -37,7 +37,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test test/pool.test.mjs test/thread.test.mjs test/model.test.mjs",
+    "test": "node --experimental-strip-types --test test/pool.test.mjs test/thread.test.mjs test/model.test.mjs test/workspace.test.mjs",
     "describe": "node --experimental-strip-types scripts/build-describe.mjs"
   },
   "cortico": {
@@ -52,11 +52,11 @@
     "locales": {
       "zh": {
         "displayName": "多线程",
-        "description": "让桌宠同时开几条独立的对话/任务线程：一条在干活时，另一条还能顺便接话；同时有两件事在跑时自动开第三条；池子始终至少留一条空闲线程接新消息。带一块实时线程池面板。"
+        "description": "让桌宠同时开几条独立的对话/任务线程：一条在干活时，另一条还能顺便接话；同时有两件事在跑时自动开第三条；池子始终至少留一条空闲线程接新消息。线程可分 think（只思考）与 work（在指定目录读写文件、搜索、跑 PowerShell，读不到密钥、碰不到键鼠），面板能看见步骤与工具、能一键降级。"
       },
       "en": {
         "displayName": "Threads",
-        "description": "Runs several independent conversation/task lanes at once. A spare lane is always kept idle for new messages, another lane opens when two are busy, and a live pool panel shows what each lane is doing."
+        "description": "Runs several independent conversation/task lanes at once. A spare lane is always kept idle for new messages, another lane opens when two are busy, and a live pool panel shows what each lane is doing. Lanes can be think-only or work lanes with scoped file and PowerShell tools."
       }
     }
   }

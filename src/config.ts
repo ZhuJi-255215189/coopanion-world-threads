@@ -20,6 +20,15 @@ export interface ThreadsConfigSection {
   reserveIdle: number;
   /** 池子满时：queue=排队等空位；borrow=临时借用保底那条。 */
   onFull: FullPolicy;
+  /**
+   * 全局开关：允不允许派 work 档线程（能读写文件、跑命令）。
+   * 关掉后 thread_ask 的 work 一律降为 think；已经在跑的工具轮也会在下一步停手。
+   */
+  allowWork: boolean;
+  /** work 档一条任务里最多几步工具调用。 */
+  maxSteps: number;
+  /** run_powershell 的默认超时（秒）；命令自己也能覆盖。 */
+  commandTimeoutSec: number;
   /** 每条线程带几轮对话（一问一答算一轮）。 */
   historyTurns: number;
   /** 单次回复的 token 上限。 */
@@ -40,6 +49,9 @@ export const THREADS_DEFAULTS: ThreadsConfigSection = {
   maxThreads: 4,
   reserveIdle: 1,
   onFull: 'queue',
+  allowWork: true,
+  maxSteps: 8,
+  commandTimeoutSec: 60,
   historyTurns: 8,
   maxTokens: 2048,
   temperature: 0.8,
@@ -93,6 +105,35 @@ export const THREADS_CONFIG_GROUP: ConfigGroup = {
           'queue（默认）＝排队，等某条线程空出来，空闲保底不破。'
           + 'borrow＝临时借用那条保底的空闲线程，先干起来，等别的线程空下来再把保底补回去。'
           + 'borrow 更跟手，但借用期间没有空闲线程接突如其来的插话。',
+      },
+      'worlds.threads.allowWork': {
+        type: 'boolean',
+        title: '允许线程使用工具（work 档）',
+        'x-hot': true,
+        description:
+          '打开后，派活时可以给线程选「work」档：能在你指定的工作目录里读文件、写文件、列目录、按内容搜索、跑 PowerShell。'
+          + '关掉则所有 work 请求自动降为「think」，线程只能想和写文字。'
+          + '无论开关如何，线程都读不到 .env / 密钥 / 凭据文件，也操作不了键鼠、发不了消息。',
+      },
+      'worlds.threads.maxSteps': {
+        type: 'integer',
+        title: '一条任务最多几步工具调用',
+        minimum: 1,
+        maximum: 24,
+        'x-suffix': '步',
+        'x-hot': true,
+        description:
+          'work 档一次任务里，模型最多连续调用几次工具。到上限还没给最终答复就按「步骤超限」失败回报。'
+          + '默认 8；复杂任务可以调大，但每一步都是一次模型请求，会计费。',
+      },
+      'worlds.threads.commandTimeoutSec': {
+        type: 'integer',
+        title: '单条命令超时',
+        minimum: 5,
+        maximum: 600,
+        'x-suffix': '秒',
+        'x-hot': true,
+        description: '线程跑 PowerShell 命令的默认超时，默认 60 秒；命令自己还可以用更短或更长的 timeout_sec 覆盖它。',
       },
       'worlds.threads.historyTurns': {
         type: 'integer',
@@ -167,6 +208,9 @@ export function readThreadsConfig(cfg: Partial<ThreadsConfigSection> | undefined
     maxThreads,
     reserveIdle: Math.min(Math.max(0, Math.floor(num(c.reserveIdle, THREADS_DEFAULTS.reserveIdle))), Math.max(0, maxThreads - 1)),
     onFull: c.onFull === 'borrow' ? 'borrow' : 'queue',
+    allowWork: c.allowWork !== false,
+    maxSteps: Math.min(24, Math.max(1, Math.floor(num(c.maxSteps, THREADS_DEFAULTS.maxSteps)))),
+    commandTimeoutSec: Math.min(600, Math.max(5, Math.floor(num(c.commandTimeoutSec, THREADS_DEFAULTS.commandTimeoutSec)))),
     historyTurns: Math.max(1, Math.floor(num(c.historyTurns, THREADS_DEFAULTS.historyTurns))),
     maxTokens: Math.max(128, Math.floor(num(c.maxTokens, THREADS_DEFAULTS.maxTokens))),
     temperature: Math.min(2, Math.max(0, num(c.temperature, THREADS_DEFAULTS.temperature))),

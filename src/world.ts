@@ -4,6 +4,11 @@
  * 它不碰 Core 的主 session，也不改 Persona：每条线程自己带上下文、自己调模型，
  * 干完活再把结果作为一条事件交回主 session，由桌宠用自己的口吻说出来。
  *
+ * 线程有两档：
+ *   · think —— 只调模型，只写文字（默认）。
+ *   · work  —— 带一套限定在 cwd 里的工具：读、写、改、列目录、搜索、跑 PowerShell。
+ *              工具由 WorkspaceTools 执行，敏感文件与越界路径一律拒绝；面板能看见、能降级。
+ *
  * 为什么这样设计：Cortico 的 Core 只有一个接收事件的常驻 session，
  * 想在不改框架的前提下并行处理多件事，唯一干净的位置就是 World——
  * World 本来就可以推事件、给工具、带面板，也可以自己调模型。
@@ -11,15 +16,21 @@
  * 池子的规则见 pool.ts：空闲保底 1 条，所以「两条在忙」时池子里是三条（2 忙 + 1 闲），
  * 第三件事进来会开第四条；到上限才排队（或按配置临时借用保底那条）。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { THREADS_CONFIG_GROUP, readThreadsConfig, type ThreadsConfigSection } from './config.ts';
 import { ThreadPool } from './pool.ts';
-import { Thread, titleOf } from './thread.ts';
-import { complete, endpointLabel, resolveEndpoint, type ModelMessage } from './model.ts';
+import {
+  Thread, titleOf, ThreadError, type FailureKind, type ThreadProfile, type ToolRunResult,
+} from './thread.ts';
+import {
+  complete, completeTurn, endpointLabel, resolveEndpoint, type AgentMessage, type ModelMessage, type ModelUsage,
+  type ToolSpec, type TurnResult,
+} from './model.ts';
+import { WorkspaceTools, type WorkToolSpec } from './workspace.ts';
 
 export const THREADS_REPORT = 'threads.report';
 export const THREADS_ERROR = 'threads.error';
@@ -31,10 +42,28 @@ const TASK_MAX = 12_000;
 const REPORT_MAX = 6_000;
 /** 写进线程指令的人格文件上限：只借一点语气，不复制整个工作区。 */
 const PERSONA_MAX = 2_600;
+/** work 档单次读文件 / 输出上限（workspace.ts 的默认值也在这里定一次）。 */
+const MAX_READ_BYTES = 256 * 1024;
+const MAX_TOOL_OUTPUT = 24_000;
+
+const KIND_LABEL: Record<FailureKind, string> = {
+  empty: '模型返回空',
+  timeout: '超时',
+  canceled: '被取消',
+  http: '模型接口报错',
+  network: '网络错误',
+  parse: '返回格式不认识',
+  model: '模型出错',
+  tool: '工具报错',
+  steps: '步骤超限',
+  unknown: '原因不明',
+};
 
 interface QueuedTask {
   text: string;
   title: string;
+  profile: ThreadProfile;
+  cwd: string;
 }
 
 interface StoredThread {
@@ -78,7 +107,9 @@ export const THREADS_TOOL_SPECS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
       '把一件可以独立完成的事交给一条后台线程，立刻返回，你自己继续陪着对方。'
       + '对方交代的活要花一会儿（写东西、整理、比较、算、想），或者你手上已经有一件事在跑时用它。'
       + '不要用它来做：一句就能答完的闲聊；需要你亲自看屏幕、动手操作电脑的事（那些用你自己的工具）。'
-      + '线程也没有文件工具；要基于某份资料干活，先把关键内容摘进 text。'
+      + 'profile 选档：think（默认）只思考、只写文字；work 能在 cwd 里读文件、写文件、改文件、列目录、按内容搜索、跑 PowerShell。'
+      + '要读一个现成文件、跑命令看结果、整理目录，就用 work 并给 cwd；只是写字、想方案、比较，用 think。'
+      + 'cwd 是 work 档的根目录，省略则用你的工作区；线程绝对不许越出它，也读不到 .env、密钥、凭据，碰不到键鼠和发消息通道。'
       + 'text 写清楚要做什么、交付什么；title 是给人看的一行小标题，可省。'
       + '线程完成后会有一条回报，你用自己的口吻把结果告诉对方，别提前替它编答案。',
     tags: ['flow', 'write'],
@@ -88,6 +119,15 @@ export const THREADS_TOOL_SPECS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
       properties: {
         text: { type: 'string', description: '交给线程的任务，写清目标与交付物。' },
         title: { type: 'string', description: '一行小标题，给人看；省略时取任务开头。' },
+        profile: {
+          type: 'string',
+          enum: ['think', 'work'],
+          description: 'think（默认）只思考；work 可用文件与命令工具。',
+        },
+        cwd: {
+          type: 'string',
+          description: '仅 work 档：工作目录，绝对路径或相对部署目录。省略则用你的工作区。',
+        },
       },
       required: ['text'],
     },
@@ -97,6 +137,7 @@ export const THREADS_TOOL_SPECS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     description:
       '给一条已经在跑的线程补一句话：对方改了要求、补了条件，或者只是顺便接一句。'
       + '线程会在手头这一轮答完后处理它，不会打断正在进行的模型调用。'
+      + '只能转话，不能借它给线程临时加工具权限；要换档或换目录，等这条线程空下来后重新派活。'
       + '如果对方只是在跟你闲聊，不用转给线程——你自己答就好。',
     tags: ['write'],
     parameters: {
@@ -111,7 +152,8 @@ export const THREADS_TOOL_SPECS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   },
   {
     name: 'thread_list',
-    description: '看一眼线程池：哪几条在忙、哪几条空闲、排队的还有几件、各自上次在做什么。派活前不确定时先看这个。',
+    description:
+      '看一眼线程池：哪几条在忙、哪几条空闲、各自什么档位（think/work）、work 线程在哪个目录、跑到了第几步、最近调用了什么工具、排队的还有几件。派活前不确定时先看这个。',
     tags: ['read', 'snapshot'],
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
@@ -142,8 +184,8 @@ export const THREADS_EVENTS = [
   {
     type: THREADS_ERROR,
     description: {
-      zh: '某条后台线程这次调用失败了：带标题与原因，让桌宠决定怎么说明。',
-      en: 'A background thread failed this call: the title and the reason, for the pet to explain.',
+      zh: '某条后台线程这次调用失败了：带标题、失败类别（模型返回空/超时/工具报错/被取消/步骤超限）与原因，让桌宠决定怎么说明。',
+      en: 'A background thread failed this call: the title, the failure kind (empty, timeout, tool error, canceled, too many steps) and the reason, for the pet to explain.',
     },
     trigger: 'flush' as const,
   },
@@ -165,6 +207,8 @@ export class ThreadsWorld implements World {
   private readonly botName: string;
   private readonly pool = new ThreadPool<QueuedTask>({ maxThreads: 4, reserveIdle: 1, onFull: 'queue' });
   private readonly threads = new Map<string, Thread>();
+  /** 每条 work 线程一个执行器，按 cwd 缓存；线程换目录时重建。 */
+  private readonly workspaces = new Map<string, { cwd: string; tools: WorkspaceTools }>();
   private readonly stateFile: string;
   private seq = 0;
   private host: WorldHost | null = null;
@@ -235,8 +279,8 @@ export class ThreadsWorld implements World {
           id: 'live',
           title: zh ? '多线程 · 线程池' : 'Threads · live',
           description: zh
-            ? '每一条线程在忙什么、空了多久、最近一句说了什么；池子里还留没留着空闲的那一条。'
-            : 'What each thread is doing, how long it has been idle, its latest line; and whether the spare thread is still there.',
+            ? '每一条线程在忙什么、什么档位、在哪个目录、跑了几步、刚用了什么工具、最近一句说了什么；可以把 work 线程降级或停掉。'
+            : 'What each lane is doing, its profile, working directory, steps, latest tools and line; downgrade a work lane or stop it.',
           getMethods: ['snapshot'],
         },
       ],
@@ -244,6 +288,7 @@ export class ThreadsWorld implements World {
         if (panel !== 'live') throw new Error(zh ? `未知面板：${panel}` : `Unknown panel: ${panel}`);
         if (method === 'snapshot') return this.snapshot();
         if (method === 'stop') return this.panelStop(String(args?.[0] ?? ''));
+        if (method === 'downgrade') return this.panelDowngrade(String(args?.[0] ?? ''));
         throw new Error(zh ? `未知方法：${method}` : `Unknown method: ${method}`);
       },
       promptDocs: [
@@ -251,16 +296,16 @@ export class ThreadsWorld implements World {
           key: 'worlds.threads.envPrompt',
           title: zh ? '多线程 · 环境提示词' : 'Threads · environment prompt',
           description: zh
-            ? '告诉她线程池怎么用：什么时候派活、什么时候自己答、回报来了怎么转告。'
-            : 'How to use the pool: when to delegate, when to answer directly, how to relay a report.',
+            ? '告诉她线程池怎么用：什么时候派活、think/work 怎么选、回报来了怎么转告。'
+            : 'How to use the pool: when to delegate, think versus work, how to relay a report.',
           path: ENV_PROMPT_FILE,
           role: 'envPrompt',
           vars: [
             {
               name: 'threads.status',
               description: zh
-                ? '此刻的线程池状态：几条在忙、几条空闲、排了几件、上限多少。'
-                : 'The pool right now: busy, idle, queued, and the cap.',
+                ? '此刻的线程池状态：几条在忙、几条空闲、排了几件、上限多少、work 档开没开。'
+                : 'The pool right now: busy, idle, queued, the cap, and whether work is allowed.',
             },
           ],
         },
@@ -275,9 +320,10 @@ export class ThreadsWorld implements World {
     this.initError = null;
     this.pool.clear();
     this.threads.clear();
+    this.workspaces.clear();
     this.seq = 0;
     try {
-      host.log.info('多线程：World 启动', { state: this.stateFile });
+      host.log.info('多线程：World 启动', { state: this.stateFile, work: this.config.allowWork });
     } catch {
       /* 日志失败不影响启动 */
     }
@@ -298,6 +344,7 @@ export class ThreadsWorld implements World {
       const counts = this.pool.counts;
       this.host?.log.info('多线程：线程池已就绪', {
         threads: counts.size, idle: counts.idle, max: counts.max, state: this.stateFile,
+        work: this.config.allowWork ? '可用' : '已关闭',
       });
     } catch (error) {
       this.initError = error instanceof Error ? error.message : String(error);
@@ -328,6 +375,7 @@ export class ThreadsWorld implements World {
       }
     }
     this.threads.clear();
+    this.workspaces.clear();
     this.pool.clear();
     try {
       host?.log.info('多线程：World 停止');
@@ -351,21 +399,36 @@ export class ThreadsWorld implements World {
     if (text.length > TASK_MAX) return `任务太长了（${text.length} 字符），请压缩到 ${TASK_MAX} 以内，或先写进文件再让线程读。`;
     const title = typeof args.title === 'string' && args.title.trim() ? titleOf(args.title, 40) : titleOf(text);
     const cfg = this.config;
+    let profile: ThreadProfile = args.profile === 'work' ? 'work' : 'think';
+    let cwd = '';
+    let downgraded = '';
+    if (profile === 'work') {
+      if (!cfg.allowWork) {
+        profile = 'think';
+        downgraded = '（work 档已在设置里关闭，这次降为只思考）';
+      } else {
+        const dir = this.resolveWorkDir(args.cwd);
+        if (!dir.ok) return dir.error;
+        cwd = dir.dir;
+      }
+    }
     this.syncPool(cfg);
     const plan = this.pool.plan();
+    const task: QueuedTask = { text, title, profile, cwd };
     if (plan.kind === 'queue') {
-      const position = this.pool.enqueue({ text, title });
+      const position = this.pool.enqueue(task);
       this.saveSoon();
-      return `池子满了（${this.pool.counts.running} 忙 / ${this.pool.counts.idle} 闲 / 上限 ${cfg.maxThreads}），已排队：第 ${position} 位，标题「${title}」。空出来就会自动开工，不用再问。`;
+      return `池子满了（${this.pool.counts.running} 忙 / ${this.pool.counts.idle} 闲 / 上限 ${cfg.maxThreads}），已排队：第 ${position} 位，标题「${title}」${downgraded}。空出来就会自动开工，不用再问。`;
     }
     const thread = plan.kind === 'reuse' ? this.threads.get(plan.threadId) : this.spawnThread();
     if (!thread) return '找不到空闲线程，请稍后再试。';
     this.pool.assign(thread.id);
-    thread.start(text, title);
+    thread.start(text, title, { profile, cwd });
     this.ensureReserve();
     this.saveSoon();
-    this.host.log.debug('多线程：派活', { thread: thread.id, title, plan: plan.kind });
-    return `已交给 ${thread.id}（${plan.kind === 'reuse' ? '复用了空闲线程' : '新开了一条线程'}），标题「${title}」。池子：${this.pool.counts.running} 忙 / ${this.pool.counts.idle} 闲 / 上限 ${cfg.maxThreads}，排队 ${this.pool.counts.queued}。完成后会有回报。`;
+    this.host.log.debug('多线程：派活', { thread: thread.id, title, plan: plan.kind, profile, cwd: cwd || undefined });
+    const mode = profile === 'work' ? `work 档，工作目录 ${cwd}` : 'think 档';
+    return `已交给 ${thread.id}（${plan.kind === 'reuse' ? '复用了空闲线程' : '新开了一条线程'}），${mode}，标题「${title}」${downgraded}。池子：${this.pool.counts.running} 忙 / ${this.pool.counts.idle} 闲 / 上限 ${cfg.maxThreads}，排队 ${this.pool.counts.queued}。完成后会有回报。`;
   }
 
   private toolTell(args: Record<string, unknown>): string {
@@ -394,15 +457,24 @@ export class ThreadsWorld implements World {
       return this.initError ? `线程池初始化失败：${this.initError}` : '线程池正在启动，请过一两秒再试。';
     }
     const counts = this.pool.counts;
-    const head = `线程池 ${counts.size}/${counts.max}（保底 ${counts.reserve} 空闲）：${counts.running} 忙 / ${counts.idle} 闲 / ${counts.queued} 排队。`;
+    const work = this.config.allowWork ? 'work 可用' : 'work 已关闭';
+    const head = `线程池 ${counts.size}/${counts.max}（保底 ${counts.reserve} 空闲）：${counts.running} 忙 / ${counts.idle} 闲 / ${counts.queued} 排队。${work}。`;
     const lines = [...this.threads.values()].map((thread) => {
       const state = thread.state === 'running'
         ? `忙 ${Math.max(1, Math.round((Date.now() - (thread.startedAt ?? Date.now())) / 1000))}s`
         : '闲';
+      const scope = thread.profile === 'work'
+        ? `work → ${clip(thread.cwd || '（未指定）', 60)}`
+        : 'think';
       const last = thread.lastReply ? ` · 最近：${clip(thread.lastReply.replace(/\s+/g, ' '), 60)}` : '';
-      return `${thread.id} [${state}] ${thread.title || '（还没接过活）'} · 已回 ${thread.replies} 条${last}`;
+      const failure = thread.failureKind ? ` · 上次失败：${KIND_LABEL[thread.failureKind]}` : '';
+      const tools = thread.steps > 0 ? ` · 步骤 ${thread.steps}，工具 ${thread.toolCalls} 次` : '';
+      const recent = thread.recentTools.length
+        ? ` · 刚用 ${thread.recentTools.slice(-2).map((t) => `${t.name}${t.ok ? '✓' : '✗'}`).join(' ')}`
+        : '';
+      return `${thread.id} [${state}] [${scope}] ${thread.title || '（还没接过活）'}${tools}${recent} · 已回 ${thread.replies} 条${failure}${last}`;
     });
-    const queued = this.pool.peekQueue(5).map((task, index) => `排队 ${index + 1}. ${task.title}`);
+    const queued = this.pool.peekQueue(5).map((task, index) => `排队 ${index + 1}. ${task.title}（${task.profile === 'work' ? 'work' : 'think'}）`);
     return [head, ...lines, ...queued].join('\n') || head;
   }
 
@@ -412,6 +484,7 @@ export class ThreadsWorld implements World {
     if (!thread) return `没有 ${id} 这条线程。`;
     thread.dispose();
     this.threads.delete(id);
+    this.workspaces.delete(id);
     this.pool.remove(id);
     this.dispatchQueue();
     this.ensureReserve();
@@ -431,6 +504,10 @@ export class ThreadsWorld implements World {
   private threadFor(id: string): Thread {
     const thread = new Thread(id, {
       complete: (messages, signal, threadId) => this.callModel(messages, signal, threadId),
+      turn: (messages, tools, signal, threadId) => this.callTurn(messages, tools, signal, threadId),
+      callTool: (name, args, signal, threadId) => this.callTool(name, args, signal, threadId),
+      toolSpecs: (threadId) => this.toolSpecsFor(threadId),
+      maxSteps: () => this.config.maxSteps,
       onReply: (self, reply, input) => this.onReply(self, reply, input),
       onError: (self, error, input) => this.onError(self, error, input),
       onIdle: (self) => this.onIdle(self),
@@ -439,6 +516,67 @@ export class ThreadsWorld implements World {
     this.threads.set(id, thread);
     this.pool.add(id, 'idle');
     return thread;
+  }
+
+  /** 线程此刻的工具表：只有 work 档且全局开关打开时才有。 */
+  private toolSpecsFor(threadId: string): ToolSpec[] {
+    const thread = this.threads.get(threadId);
+    if (!thread || thread.profile !== 'work') return [];
+    if (!this.config.allowWork) return [];
+    const workspace = this.workspaceFor(thread);
+    return workspace ? (workspace.specs() as WorkToolSpec[]) : [];
+  }
+
+  /** 按 thread.cwd 惰性创建执行器；目录没了就返回 null（线程只能答文字）。 */
+  private workspaceFor(thread: Thread): WorkspaceTools | null {
+    if (!thread.cwd) return null;
+    const cached = this.workspaces.get(thread.id);
+    if (cached && cached.cwd === thread.cwd) return cached.tools;
+    try {
+      const tools = new WorkspaceTools({
+        cwd: thread.cwd,
+        protectedPaths: this.protectedPaths(),
+        maxReadBytes: MAX_READ_BYTES,
+        maxOutputChars: MAX_TOOL_OUTPUT,
+        commandTimeoutSec: this.config.commandTimeoutSec,
+      });
+      this.workspaces.set(thread.id, { cwd: thread.cwd, tools });
+      return tools;
+    } catch (error) {
+      this.host?.log.warn('多线程：工作目录不可用', {
+        thread: thread.id, cwd: thread.cwd, error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+
+  /** 线程一律不许读写的部署目录。 */
+  private protectedPaths(): string[] {
+    return [
+      join(this.botDir, '.env'),
+      join(this.botDir, '..', 'providers'),
+      join(this.dataDir, 'threads'),
+    ];
+  }
+
+  private resolveWorkDir(input: unknown): { ok: true; dir: string } | { ok: false; error: string } {
+    const raw = typeof input === 'string' ? input.trim() : '';
+    const fallback = join(this.botDir, 'workspace');
+    const base = existsSync(fallback) ? fallback : this.botDir;
+    const target = raw ? (isAbsolute(raw) ? raw : resolve(this.botDir, raw)) : base;
+    if (!existsSync(target)) return { ok: false, error: `工作目录不存在：${target}` };
+    let real: string;
+    try {
+      real = realpathSync.native(target);
+    } catch {
+      real = target;
+    }
+    try {
+      if (!statSync(real).isDirectory()) return { ok: false, error: `工作目录不是文件夹：${real}` };
+    } catch {
+      return { ok: false, error: `工作目录读不了：${real}` };
+    }
+    return { ok: true, dir: real };
   }
 
   private syncPool(cfg = this.config): void {
@@ -497,8 +635,8 @@ export class ThreadsWorld implements World {
           return;
         }
         this.pool.assign(thread.id);
-        thread.start(task.text, task.title);
-        this.host?.log.debug('多线程：排队任务开工', { thread: thread.id, title: task.title });
+        thread.start(task.text, task.title, { profile: task.profile, cwd: task.cwd });
+        this.host?.log.debug('多线程：排队任务开工', { thread: thread.id, title: task.title, profile: task.profile });
       } catch (error) {
         this.pool.enqueue(task);
         this.host?.log.error('多线程：排队任务开工失败', { err: error });
@@ -508,47 +646,90 @@ export class ThreadsWorld implements World {
     }
   }
 
+  // ── 模型调用与工具执行 ──────────────────────────────────────────────────
+
   private async callModel(messages: readonly ModelMessage[], signal: AbortSignal, threadId: string): Promise<string> {
     const cfg = this.config;
     const resolved = resolveEndpoint(this.botDir, { endpoint: cfg.endpoint, model: cfg.model, apiKeyEnv: cfg.apiKeyEnv });
-    if (!resolved.endpoint) throw new Error(resolved.error ?? '模型端点不可用');
+    if (!resolved.endpoint) throw new ThreadError('model', resolved.error ?? '模型端点不可用');
     const result = await complete(resolved.endpoint, {
-      instructions: this.instructions(),
+      instructions: this.instructions(threadId),
       messages,
       maxTokens: cfg.maxTokens,
       temperature: cfg.temperature,
       timeoutMs: cfg.timeoutSec * 1000,
       signal,
     });
-    if (result.usage && this.host?.reportUsage) {
-      try {
-        this.host.reportUsage(result.usage, { model: resolved.endpoint.model, label: `线程 ${threadId}` });
-      } catch {
-        /* 记账失败不影响这次回复 */
-      }
-    }
+    this.reportUsage(result.usage, resolved.endpoint.model, threadId);
     return result.text;
+  }
+
+  private async callTurn(messages: readonly AgentMessage[], tools: readonly ToolSpec[], signal: AbortSignal, threadId: string): Promise<TurnResult> {
+    const cfg = this.config;
+    const resolved = resolveEndpoint(this.botDir, { endpoint: cfg.endpoint, model: cfg.model, apiKeyEnv: cfg.apiKeyEnv });
+    if (!resolved.endpoint) throw new ThreadError('model', resolved.error ?? '模型端点不可用');
+    const result = await completeTurn(resolved.endpoint, {
+      instructions: this.instructions(threadId),
+      messages,
+      tools,
+      maxTokens: cfg.maxTokens,
+      temperature: cfg.temperature,
+      timeoutMs: cfg.timeoutSec * 1000,
+      signal,
+    });
+    this.reportUsage(result.usage, resolved.endpoint.model, threadId);
+    return result;
+  }
+
+  private async callTool(name: string, args: Record<string, unknown>, signal: AbortSignal, threadId: string): Promise<ToolRunResult> {
+    const thread = this.threads.get(threadId);
+    if (!thread || thread.profile !== 'work') return { text: '这条线程没有工具权限。', ok: false };
+    if (!this.config.allowWork) return { text: 'work 档已在设置里关闭，工具不能执行。', ok: false };
+    const workspace = this.workspaceFor(thread);
+    if (!workspace) return { text: '工作目录不可用，工具不能执行。', ok: false };
+    return workspace.call(name, args, signal);
+  }
+
+  private reportUsage(usage: ModelUsage | undefined, model: string, threadId: string): void {
+    if (!usage || !this.host?.reportUsage) return;
+    try {
+      this.host.reportUsage(usage, { model, label: `线程 ${threadId}` });
+    } catch {
+      /* 记账失败不影响这次回复 */
+    }
   }
 
   private async onReply(thread: Thread, reply: string, input: string): Promise<void> {
     this.saveSoon();
-    this.host?.log.info('多线程：线程完成', { thread: thread.id, title: thread.title, chars: reply.length });
+    this.host?.log.info('多线程：线程完成', {
+      thread: thread.id, title: thread.title, profile: thread.profile, steps: thread.steps, tools: thread.toolCalls, chars: reply.length,
+    });
     const text = `[后台线程 ${thread.id} 完成] ${thread.title}\n${clip(reply, REPORT_MAX)}`;
     await this.push(THREADS_REPORT, text, {
       thread: thread.id,
       title: thread.title,
+      profile: thread.profile,
+      steps: thread.steps,
+      toolCalls: thread.toolCalls,
       input: clip(input, 500),
       reply: clip(reply, REPORT_MAX),
     });
   }
 
-  private async onError(thread: Thread, error: Error, input: string): Promise<void> {
+  private async onError(thread: Thread, error: ThreadError, input: string): Promise<void> {
     this.saveSoon();
-    this.host?.log.warn('多线程：线程失败', { thread: thread.id, title: thread.title, error: error.message });
-    const text = `[后台线程 ${thread.id} 失败] ${thread.title}\n原因：${clip(error.message, 500)}`;
+    const kind = thread.failureKind ?? error.kind ?? 'unknown';
+    this.host?.log.warn('多线程：线程失败', {
+      thread: thread.id, title: thread.title, profile: thread.profile, kind, error: error.message,
+    });
+    const text = `[后台线程 ${thread.id} 失败] ${thread.title}\n类别：${KIND_LABEL[kind] ?? kind}\n原因：${clip(error.message, 500)}`;
     await this.push(THREADS_ERROR, text, {
       thread: thread.id,
       title: thread.title,
+      profile: thread.profile,
+      kind,
+      steps: thread.steps,
+      toolCalls: thread.toolCalls,
       input: clip(input, 500),
       error: clip(error.message, 500),
     });
@@ -576,8 +757,12 @@ export class ThreadsWorld implements World {
   /**
    * 线程的 system 文本。只借人格文件的三千字以内的开头，目的是语气一致，
    * 不把整份记忆搬进每条线程——那会很贵，也会让线程以为自己知道得比实际多。
+   * work 档额外写明工作目录与工具边界。
    */
-  private instructions(): string {
+  private instructions(threadId: string): string {
+    const thread = this.threads.get(threadId);
+    const profile = thread?.profile ?? 'think';
+    const cwd = thread?.cwd ?? '';
     const readPersona = (name: string): string => {
       for (const dir of ['workspace', 'memory']) {
         const text = readText(join(this.botDir, dir, name)).trim();
@@ -594,6 +779,16 @@ export class ThreadsWorld implements World {
       '对方用哪种语言，你就用哪种语言；对方没要求时不要主动加戏、不要反问要不要继续。',
       '你只看见这一个任务和少量人格摘录，看不到聊天全文；不确定的事就说不知道，不要编。',
     ];
+    if (profile === 'work' && this.config.allowWork) {
+      lines.push(
+        `\n# 你手上的工具（work 档）\n`
+        + `你的工作目录是：${cwd}。所有相对路径都以它为准，绝对不许越出它；越界的调用会被拒绝。\n`
+        + '可用：read_file（读文本，按行）、write_file（整体写）、edit_file（局部替换）、list_dir（看结构）、search_files（按内容搜索）、run_powershell（跑命令，默认在同一个目录）。\n'
+        + '先看再改：改文件前先 read_file 确认原文，改完再用 read_file 或 run_powershell 核对。\n'
+        + '读不到 .env、密钥、凭据文件，也读不到受保护的部署目录；不要尝试绕过。\n'
+        + '工具跑完、结果确认过，再给最终答复；答复里说结果和关键发现，不要逐条罗列你调了什么工具。',
+      );
+    }
     if (constitution) lines.push(`\n# 关于你自己（摘录）\n${clip(constitution, PERSONA_MAX)}`);
     if (partner) lines.push(`\n# 关于对方（摘录）\n${clip(partner, PERSONA_MAX)}`);
     return lines.join('\n');
@@ -605,25 +800,38 @@ export class ThreadsWorld implements World {
     if (this.initError) return `线程池初始化失败：${clip(this.initError, 120)}`;
     if (!this.ready) return '线程池正在启动…';
     const counts = this.pool.counts;
-    return `线程池 ${counts.size}/${counts.max}：${counts.running} 条在忙，${counts.idle} 条空闲（保底 ${counts.reserve}），${counts.queued} 件排队。`;
+    const work = this.config.allowWork ? 'work 可用' : 'work 已关闭';
+    return `线程池 ${counts.size}/${counts.max}：${counts.running} 条在忙，${counts.idle} 条空闲（保底 ${counts.reserve}），${counts.queued} 件排队；${work}。`;
   }
 
   snapshot(): Record<string, unknown> {
     const counts = this.pool.counts;
     const cfg = this.config;
+    const defaultCwd = join(this.botDir, 'workspace');
     return {
       at: nowIso(),
       botName: this.botName,
       ready: this.ready,
       ...(this.initError ? { initError: this.initError } : {}),
       pool: { ...counts, onFull: cfg.onFull },
+      work: {
+        allowed: cfg.allowWork,
+        maxSteps: cfg.maxSteps,
+        commandTimeoutSec: cfg.commandTimeoutSec,
+        defaultCwd: existsSync(defaultCwd) ? defaultCwd : this.botDir,
+      },
       threads: [...this.threads.values()].map((thread) => thread.snapshot()),
-      queue: this.pool.peekQueue(20).map((task, index) => ({ position: index + 1, title: task.title, text: clip(task.text, 90) })),
+      queue: this.pool.peekQueue(20).map((task, index) => ({
+        position: index + 1, title: task.title, profile: task.profile, text: clip(task.text, 90),
+      })),
       model: endpointLabel(this.botDir, { endpoint: cfg.endpoint, model: cfg.model, apiKeyEnv: cfg.apiKeyEnv }),
       config: {
         maxThreads: cfg.maxThreads,
         reserveIdle: cfg.reserveIdle,
         onFull: cfg.onFull,
+        allowWork: cfg.allowWork,
+        maxSteps: cfg.maxSteps,
+        commandTimeoutSec: cfg.commandTimeoutSec,
         historyTurns: cfg.historyTurns,
         maxTokens: cfg.maxTokens,
         temperature: cfg.temperature,
@@ -637,9 +845,20 @@ export class ThreadsWorld implements World {
     if (!thread) return { ok: false, error: `没有 ${id} 这条线程` };
     thread.dispose();
     this.threads.delete(id);
+    this.workspaces.delete(id);
     this.pool.remove(id);
     this.dispatchQueue();
     this.ensureReserve();
+    this.saveSoon();
+    return { ok: true, snapshot: this.snapshot() };
+  }
+
+  private async panelDowngrade(id: string): Promise<{ ok: boolean; snapshot?: Record<string, unknown>; error?: string }> {
+    const thread = this.threads.get(id);
+    if (!thread) return { ok: false, error: `没有 ${id} 这条线程` };
+    if (thread.profile !== 'work') return { ok: false, error: `${id} 已经是 think 档` };
+    thread.downgrade();
+    this.workspaces.delete(id);
     this.saveSoon();
     return { ok: true, snapshot: this.snapshot() };
   }
@@ -668,6 +887,7 @@ export class ThreadsWorld implements World {
         thread.title = typeof item.title === 'string' ? item.title : '';
         thread.history = history;
         thread.lastReply = typeof item.lastReply === 'string' ? item.lastReply : '';
+        // 重启后一律回到 think：工具权限不跨重启保留，要干活重新派 work。
         const numeric = Number(/^t(\d+)$/.exec(item.id)?.[1] ?? 0);
         if (Number.isFinite(numeric)) this.seq = Math.max(this.seq, numeric);
         restored++;
@@ -699,7 +919,7 @@ export class ThreadsWorld implements World {
       })),
     };
     try {
-      mkdirSync(dirname(this.stateFile), { recursive: true });
+      mkdirSync(join(this.dataDir, 'threads'), { recursive: true });
       const tmp = `${this.stateFile}.tmp`;
       writeFileSync(tmp, JSON.stringify(state), 'utf8');
       renameSync(tmp, this.stateFile);

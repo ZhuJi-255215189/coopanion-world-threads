@@ -5,7 +5,10 @@
  * 也允许在扩展配置里单独指定。协议先按 Responses（DeepSeek 等 Coo 端点走这个），
  * 遇到 404/405 自动退回 Chat Completions，并记住这条端点的选择。
  *
- * 这里刻意做得很小：一次请求、一个超时、失败重试一次，不引入流式与工具调用。
+ * 两种调用形态：
+ *   · complete()     —— think 档：一次纯文本请求，不带动具（保持旧行为）。
+ *   · completeTurn() —— work 档：带 tools 的一次请求，返回文本 + function calls；
+ *                       线程自己执行工具，再把结果拼回历史继续问。
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,6 +17,37 @@ export interface ModelMessage {
   role: 'user' | 'assistant';
   text: string;
 }
+
+/** 模型发起的一次工具调用。arguments 是原始 JSON 字符串，由执行方解析。 */
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+/** 给模型的工具声明。 */
+export interface ToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+/** 一轮里模型的输出：文本 + 它想调用的工具（可能为空）。 */
+export interface AssistantTurn {
+  role: 'assistant';
+  text: string;
+  toolCalls: ToolCall[];
+}
+
+/** 工具执行结果，按协议回给模型。 */
+export interface ToolResultMessage {
+  role: 'tool';
+  callId: string;
+  name: string;
+  text: string;
+}
+
+export type AgentMessage = ModelMessage | AssistantTurn | ToolResultMessage;
 
 export interface EndpointConfig {
   endpoint: string;
@@ -38,6 +72,16 @@ export interface CompleteOptions {
   signal?: AbortSignal;
 }
 
+export interface TurnOptions {
+  instructions: string;
+  messages: readonly AgentMessage[];
+  tools: readonly ToolSpec[];
+  maxTokens: number;
+  temperature: number;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
 /** 与 Cortico 的 LLMUsage 同形，World 通过 reportUsage 交给宿主记账。 */
 export interface ModelUsage {
   promptTokens: number;
@@ -50,6 +94,27 @@ export interface ModelUsage {
 export interface CompletionResult {
   text: string;
   usage?: ModelUsage;
+}
+
+export interface TurnResult {
+  text: string;
+  toolCalls: ToolCall[];
+  usage?: ModelUsage;
+}
+
+/** 失败分类：线程用它把「为什么没做成」说清楚。 */
+export type ModelFailureKind = 'empty' | 'timeout' | 'canceled' | 'http' | 'network' | 'parse' | 'unknown';
+
+export class ModelError extends Error {
+  readonly kind: ModelFailureKind;
+  readonly status?: number;
+
+  constructor(message: string, kind: ModelFailureKind, status?: number) {
+    super(message);
+    this.name = 'ModelError';
+    this.kind = kind;
+    this.status = status;
+  }
 }
 
 type Protocol = 'responses' | 'chat';
@@ -126,9 +191,13 @@ export function endpointLabel(botDir: string, cfg: EndpointConfig): { host: stri
   return { host, model: endpoint.model, source: endpoint.source, ready: true };
 }
 
-function abortPair(timeoutMs: number, outer?: AbortSignal): { signal: AbortSignal; clear: () => void } {
+function abortPair(timeoutMs: number, outer?: AbortSignal): { signal: AbortSignal; clear: () => void; timedOut: () => boolean } {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('timeout')), Math.max(1000, timeoutMs));
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error('timeout'));
+  }, Math.max(1000, timeoutMs));
   const onOuter = () => controller.abort(outer?.reason);
   if (outer) {
     if (outer.aborted) controller.abort(outer.reason);
@@ -140,6 +209,7 @@ function abortPair(timeoutMs: number, outer?: AbortSignal): { signal: AbortSigna
       clearTimeout(timer);
       outer?.removeEventListener('abort', onOuter);
     },
+    timedOut: () => timedOut,
   };
 }
 
@@ -168,15 +238,80 @@ function usageOf(raw: unknown, protocol: Protocol): ModelUsage | undefined {
   };
 }
 
-function parseResponses(data: Record<string, unknown>): CompletionResult {
+/** 内部消息可能只有文本（think 档的历史），取工具调用时兜底成空数组。 */
+function callsOf(message: ModelMessage | AssistantTurn): readonly ToolCall[] {
+  const calls = (message as AssistantTurn).toolCalls;
+  return Array.isArray(calls) ? calls : [];
+}
+
+/** 把内部消息序列化成 Responses 的 input 数组（含 function_call / function_call_output）。 */
+function toResponsesInput(messages: readonly AgentMessage[]): unknown[] {
+  const items: unknown[] = [];
+  for (const message of messages) {
+    if (message.role === 'user') {
+      items.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: message.text }] });
+    } else if (message.role === 'assistant') {
+      if (message.text) {
+        items.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: message.text }] });
+      }
+      for (const call of callsOf(message)) {
+        items.push({ type: 'function_call', call_id: call.id, name: call.name, arguments: call.arguments });
+      }
+    } else {
+      items.push({ type: 'function_call_output', call_id: message.callId, output: message.text });
+    }
+  }
+  return items;
+}
+
+/** 把内部消息序列化成 Chat Completions 的 messages（含 tool_calls / tool）。 */
+function toChatMessages(messages: readonly AgentMessage[], instructions: string): unknown[] {
+  const list: unknown[] = [{ role: 'system', content: instructions }];
+  for (const message of messages) {
+    if (message.role === 'user') {
+      list.push({ role: 'user', content: message.text });
+    } else if (message.role === 'assistant') {
+      const calls = callsOf(message);
+      list.push({
+        role: 'assistant',
+        content: message.text || null,
+        ...(calls.length
+          ? { tool_calls: calls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) }
+          : {}),
+      });
+    } else {
+      list.push({ role: 'tool', tool_call_id: message.callId, content: message.text });
+    }
+  }
+  return list;
+}
+
+function toTools(tools: readonly ToolSpec[], protocol: Protocol): unknown[] | undefined {
+  if (tools.length === 0) return undefined;
+  return protocol === 'responses'
+    ? tools.map((tool) => ({ type: 'function', name: tool.name, description: tool.description, parameters: tool.parameters }))
+    : tools.map((tool) => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters } }));
+}
+
+function parseResponsesTurn(data: Record<string, unknown>): TurnResult {
   if (data.error && typeof data.error === 'object') {
     throw new Error(str((data.error as Record<string, unknown>).message) || '模型返回了错误');
   }
   const output = Array.isArray(data.output) ? data.output : [];
   const parts: string[] = [];
+  const toolCalls: ToolCall[] = [];
+  let index = 0;
   for (const item of output) {
     if (!item || typeof item !== 'object') continue;
     const entry = item as Record<string, unknown>;
+    if (entry.type === 'function_call') {
+      toolCalls.push({
+        id: str(entry.call_id) || str(entry.id) || `call_${index++}`,
+        name: str(entry.name),
+        arguments: typeof entry.arguments === 'string' ? entry.arguments : JSON.stringify(entry.arguments ?? {}),
+      });
+      continue;
+    }
     if (entry.type !== 'message') continue;
     const content = Array.isArray(entry.content) ? entry.content : [];
     for (const piece of content) {
@@ -185,26 +320,37 @@ function parseResponses(data: Record<string, unknown>): CompletionResult {
       if (part.type === 'output_text' && typeof part.text === 'string') parts.push(part.text);
     }
   }
-  return { text: parts.join('\n').trim(), usage: usageOf(data.usage, 'responses') };
+  return { text: parts.join('\n').trim(), toolCalls, usage: usageOf(data.usage, 'responses') };
 }
 
-function parseChat(data: Record<string, unknown>): CompletionResult {
+function parseChatTurn(data: Record<string, unknown>): TurnResult {
   const choices = Array.isArray(data.choices) ? data.choices : [];
   const message = choices[0] && typeof choices[0] === 'object' ? (choices[0] as Record<string, unknown>).message : null;
   const usage = usageOf(data.usage, 'chat');
-  if (!message || typeof message !== 'object') return { text: '', usage };
+  if (!message || typeof message !== 'object') return { text: '', toolCalls: [], usage };
   const content = (message as Record<string, unknown>).content;
-  if (typeof content === 'string') return { text: content.trim(), usage };
-  if (Array.isArray(content)) {
-    return {
-      text: content
-        .map((part) => (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string' ? String((part as Record<string, unknown>).text) : ''))
-        .join('')
-        .trim(),
-      usage,
-    };
+  let text = '';
+  if (typeof content === 'string') text = content.trim();
+  else if (Array.isArray(content)) {
+    text = content
+      .map((part) => (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string' ? String((part as Record<string, unknown>).text) : ''))
+      .join('')
+      .trim();
   }
-  return { text: '', usage };
+  const rawCalls = Array.isArray((message as Record<string, unknown>).tool_calls) ? (message as Record<string, unknown>).tool_calls as unknown[] : [];
+  const toolCalls: ToolCall[] = [];
+  let index = 0;
+  for (const item of rawCalls) {
+    if (!item || typeof item !== 'object') continue;
+    const call = item as Record<string, unknown>;
+    const fn = call.function && typeof call.function === 'object' ? call.function as Record<string, unknown> : {};
+    toolCalls.push({
+      id: str(call.id) || `call_${index++}`,
+      name: str(fn.name),
+      arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
+    });
+  }
+  return { text, toolCalls, usage };
 }
 
 function headers(endpoint: ResolvedEndpoint): Record<string, string> {
@@ -214,16 +360,23 @@ function headers(endpoint: ResolvedEndpoint): Record<string, string> {
   };
 }
 
-async function callOnce(endpoint: ResolvedEndpoint, opts: CompleteOptions, protocol: Protocol): Promise<CompletionResult> {
+interface WireOptions {
+  instructions: string;
+  messages: readonly AgentMessage[];
+  tools: readonly ToolSpec[];
+  maxTokens: number;
+  temperature: number;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+async function callOnce(endpoint: ResolvedEndpoint, opts: WireOptions, protocol: Protocol): Promise<TurnResult> {
   const body = protocol === 'responses'
     ? {
         model: endpoint.model,
         instructions: opts.instructions,
-        input: opts.messages.map((m) => ({
-          type: 'message',
-          role: m.role,
-          content: [{ type: m.role === 'assistant' ? 'output_text' : 'input_text', text: m.text }],
-        })),
+        input: toResponsesInput(opts.messages),
+        ...(opts.tools.length ? { tools: toTools(opts.tools, protocol), tool_choice: 'auto' } : {}),
         store: false,
         stream: false,
         max_output_tokens: opts.maxTokens,
@@ -231,10 +384,8 @@ async function callOnce(endpoint: ResolvedEndpoint, opts: CompleteOptions, proto
       }
     : {
         model: endpoint.model,
-        messages: [
-          { role: 'system', content: opts.instructions },
-          ...opts.messages.map((m) => ({ role: m.role, content: m.text })),
-        ],
+        messages: toChatMessages(opts.messages, opts.instructions),
+        ...(opts.tools.length ? { tools: toTools(opts.tools, protocol), tool_choice: 'auto' } : {}),
         stream: false,
         max_tokens: opts.maxTokens,
         temperature: opts.temperature,
@@ -250,29 +401,28 @@ async function callOnce(endpoint: ResolvedEndpoint, opts: CompleteOptions, proto
     });
     const raw = await response.text();
     if (!response.ok) {
-      const error = new Error(`HTTP ${response.status}: ${raw.replace(/\s+/g, ' ').slice(0, 400)}`) as Error & { status?: number };
-      error.status = response.status;
+      const error = new ModelError(`HTTP ${response.status}: ${raw.replace(/\s+/g, ' ').slice(0, 400)}`, 'http', response.status);
       throw error;
     }
     let data: Record<string, unknown>;
     try {
       data = JSON.parse(raw) as Record<string, unknown>;
     } catch {
-      throw new Error(`返回的不是 JSON：${raw.slice(0, 200)}`);
+      throw new ModelError(`返回的不是 JSON：${raw.slice(0, 200)}`, 'parse');
     }
-    const text = protocol === 'responses' ? parseResponses(data) : parseChat(data);
-    if (!text.text) throw new Error('模型返回了空内容');
-    return text;
+    return protocol === 'responses' ? parseResponsesTurn(data) : parseChatTurn(data);
+  } catch (error) {
+    if (error instanceof ModelError) throw error;
+    if (pair.timedOut()) throw new ModelError('模型请求超时', 'timeout');
+    if (opts.signal?.aborted) throw new ModelError('模型请求已取消', 'canceled');
+    if (error instanceof Error && error.name === 'AbortError') throw new ModelError('模型请求超时', 'timeout');
+    throw new ModelError(error instanceof Error ? error.message : String(error), 'network');
   } finally {
     pair.clear();
   }
 }
 
-/**
- * 完成一次对话。失败重试一次（仅 429 / 5xx / 网络错误）；
- * Responses 返回 404/405 时自动改用 Chat Completions。
- */
-export async function complete(endpoint: ResolvedEndpoint, opts: CompleteOptions): Promise<CompletionResult> {
+async function request(endpoint: ResolvedEndpoint, opts: WireOptions): Promise<TurnResult> {
   const cacheKey = `${endpoint.baseUrl}|${endpoint.model}`;
   let protocol: Protocol = protocolCache.get(cacheKey) ?? 'responses';
   let lastError: unknown = null;
@@ -295,7 +445,38 @@ export async function complete(endpoint: ResolvedEndpoint, opts: CompleteOptions
       break;
     }
   }
+  const kind = lastError instanceof ModelError ? lastError.kind : 'unknown';
   const message = lastError instanceof Error ? lastError.message : String(lastError);
   const status = (lastError as { status?: number })?.status;
-  throw new Error(status ? `模型请求失败（HTTP ${status}）：${message.replace(/^HTTP \d+: /, '')}` : `模型请求失败：${message}`);
+  throw new ModelError(status ? `模型请求失败（HTTP ${status}）：${message.replace(/^HTTP \d+: /, '')}` : `模型请求失败：${message}`, kind, status);
+}
+
+/** think 档：一次纯文本调用。空文本仍按失败处理（与旧版一致）。 */
+export async function complete(endpoint: ResolvedEndpoint, opts: CompleteOptions): Promise<CompletionResult> {
+  const result = await request(endpoint, {
+    instructions: opts.instructions,
+    messages: opts.messages,
+    tools: [],
+    maxTokens: opts.maxTokens,
+    temperature: opts.temperature,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+  });
+  if (!result.text) throw new ModelError('模型返回了空内容', 'empty');
+  return { text: result.text, usage: result.usage };
+}
+
+/** work 档：一次带工具的调用；文本可以为空（这时 toolCalls 必须有内容）。 */
+export async function completeTurn(endpoint: ResolvedEndpoint, opts: TurnOptions): Promise<TurnResult> {
+  const result = await request(endpoint, {
+    instructions: opts.instructions,
+    messages: opts.messages,
+    tools: opts.tools,
+    maxTokens: opts.maxTokens,
+    temperature: opts.temperature,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+  });
+  if (!result.text && result.toolCalls.length === 0) throw new ModelError('模型返回了空内容', 'empty');
+  return result;
 }
