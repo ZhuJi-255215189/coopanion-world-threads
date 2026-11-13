@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1 — 2026-11-14
+
+- 内容与 0.2.0 相同，只换版本号重发：0.2.0 在 npm 上被占位卡住（registry 返回 409「Cannot publish over previously staged version」，分阶段包里又查不到），只能换号绕过。
+
 ## 0.2.0 — 2026-11-14
 
 - **线程有工具了。** `thread_ask` 新增两个可选参数：`profile`（`think` / `work`，默认 `think`）与 `cwd`（work 档的根目录，省略用本体工作区）。
