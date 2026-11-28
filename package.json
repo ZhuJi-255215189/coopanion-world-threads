@@ -1,6 +1,6 @@
 {
   "name": "coopanion-world-threads",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Coopanion 多线程 World：让桌宠同时开几条独立的对话/任务线程，始终留一条空闲线程接新消息；线程可选 think（只思考）或 work（在指定目录里读写文件、搜索、跑 PowerShell），并带一块可观测、可降级的面板。",
   "type": "module",
   "main": "./src/index.ts",
@@ -37,7 +37,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test test/pool.test.mjs test/thread.test.mjs test/model.test.mjs test/workspace.test.mjs",
+    "test": "node --experimental-strip-types --test test/pool.test.mjs test/thread.test.mjs test/model.test.mjs test/workspace.test.mjs test/pricing.test.mjs",
     "describe": "node --experimental-strip-types scripts/build-describe.mjs"
   },
   "cortico": {
@@ -46,9 +46,7 @@
     "displayName": "多线程",
     "describe": "describe.json",
     "webUiClient": "dist/webui/client.js",
-    "tags": [
-      "companion"
-    ],
+    "tags": ["high-cost", "coopanion"],
     "locales": {
       "zh": {
         "displayName": "多线程",
