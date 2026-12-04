@@ -50,7 +50,7 @@ export const THREADS_DEFAULTS: ThreadsConfigSection = {
   reserveIdle: 1,
   onFull: 'queue',
   allowWork: true,
-  maxSteps: 8,
+  maxSteps: 24,
   commandTimeoutSec: 60,
   historyTurns: 8,
   maxTokens: 2048,
@@ -119,12 +119,14 @@ export const THREADS_CONFIG_GROUP: ConfigGroup = {
         type: 'integer',
         title: '一条任务最多几步工具调用',
         minimum: 1,
-        maximum: 24,
+        maximum: 64,
         'x-suffix': '步',
         'x-hot': true,
         description:
-          'work 档一次任务里，模型最多连续调用几次工具。到上限还没给最终答复就按「步骤超限」失败回报。'
-          + '默认 8；复杂任务可以调大，但每一步都是一次模型请求，会计费。',
+          'work 档一次任务里，模型最多连续调用几次工具。默认 24。'
+          + '快用完时，如果它已经做成了一些事，会自动放宽一档（每次至少 +8 步，最多两次，硬上限 64）；'
+          + '仍然做不完才收尾，收尾前会先让它交一版中间结果，失败回报里带上已改文件清单。'
+          + '每一步都是一次模型请求，会计费；单条线程也可以在 thread_ask 的 max_steps 里单独指定。',
       },
       'worlds.threads.commandTimeoutSec': {
         type: 'integer',
@@ -209,7 +211,7 @@ export function readThreadsConfig(cfg: Partial<ThreadsConfigSection> | undefined
     reserveIdle: Math.min(Math.max(0, Math.floor(num(c.reserveIdle, THREADS_DEFAULTS.reserveIdle))), Math.max(0, maxThreads - 1)),
     onFull: c.onFull === 'borrow' ? 'borrow' : 'queue',
     allowWork: c.allowWork !== false,
-    maxSteps: Math.min(24, Math.max(1, Math.floor(num(c.maxSteps, THREADS_DEFAULTS.maxSteps)))),
+    maxSteps: Math.min(64, Math.max(1, Math.floor(num(c.maxSteps, THREADS_DEFAULTS.maxSteps)))),
     commandTimeoutSec: Math.min(600, Math.max(5, Math.floor(num(c.commandTimeoutSec, THREADS_DEFAULTS.commandTimeoutSec)))),
     historyTurns: Math.max(1, Math.floor(num(c.historyTurns, THREADS_DEFAULTS.historyTurns))),
     maxTokens: Math.max(128, Math.floor(num(c.maxTokens, THREADS_DEFAULTS.maxTokens))),

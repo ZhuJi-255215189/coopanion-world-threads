@@ -25,6 +25,10 @@ export interface WorkToolSpec {
 export interface WorkToolResult {
   text: string;
   ok: boolean;
+  /** 写/改成功后带上目标文件，World 用它拼「这次改了哪些文件」。 */
+  changed?: { path: string; action: 'write' | 'edit' };
+  /** 读成功后带上目标文件，失败回报里用它拼「读到了哪些」。 */
+  read?: string;
 }
 
 export interface WorkspaceToolOptions {
@@ -124,6 +128,8 @@ export class WorkspaceTools {
   private readonly maxReadBytes: number;
   private readonly maxOutputChars: number;
   private readonly commandTimeoutSec: number;
+  /** 每个文件最后一次被线程读/写时的版本戳；写之前用它发现别处的改动。 */
+  private readonly seen = new Map<string, { mtimeMs: number; size: number }>();
 
   constructor(opts: WorkspaceToolOptions) {
     const raw = resolve(opts.cwd);
@@ -155,20 +161,23 @@ export class WorkspaceTools {
       },
       {
         name: 'write_file',
-        description: '在工作目录里新建或整体覆盖一个文本文件；会自动建父目录。要改局部用 edit_file。',
+        description:
+          '在工作目录里新建或整体覆盖一个文本文件；会自动建父目录。'
+          + '覆盖已存在的文件前必须先 read_file 过它——如果读完之后别处又改过，会拒绝并要求重读，避免把别人的改动盖掉。',
         parameters: {
           type: 'object',
           additionalProperties: false,
           properties: {
             path: { type: 'string', description: '相对工作目录的路径。' },
             content: { type: 'string', description: '写进去的完整内容。' },
+            expected_mtime: { type: 'string', description: '可选：只在这个文件的修改时间仍是你期望的时候才写（ISO 时间或毫秒时间戳）。' },
           },
           required: ['path', 'content'],
         },
       },
       {
         name: 'edit_file',
-        description: '把文件里的一段文本替换成另一段。旧文本必须在文件里出现；出现多次时要么加 replace_all，要么多带几行上下文。',
+        description: '把文件里的一段文本替换成另一段。旧文本必须在文件里出现；出现多次时要么加 replace_all，要么多带几行上下文。读完原文之后别处改过这个文件，会被拒绝并提示重读。',
         parameters: {
           type: 'object',
           additionalProperties: false,
@@ -177,6 +186,7 @@ export class WorkspaceTools {
             old_string: { type: 'string', description: '要替换掉的原文（尽量唯一）。' },
             new_string: { type: 'string', description: '替换成的新文本。' },
             replace_all: { type: 'boolean', description: '原文出现多次时是否全部替换，默认 false。' },
+            expected_mtime: { type: 'string', description: '可选：只在这个文件的修改时间仍是你期望的时候才改。' },
           },
           required: ['path', 'old_string', 'new_string'],
         },
@@ -291,6 +301,39 @@ export class WorkspaceTools {
     return null;
   }
 
+  // ── 文件版本 ────────────────────────────────────────────────────────────
+
+  private stamp(abs: string): { mtimeMs: number; size: number } {
+    const info = statSync(abs);
+    return { mtimeMs: info.mtimeMs, size: info.size };
+  }
+
+  /** expected_mtime 参数：ISO 时间或毫秒时间戳；没给返回 null，给了但不合法返回 'bad'。 */
+  private expectedMtime(value: unknown): number | null | 'bad' {
+    if (value === undefined || value === null || value === '') return null;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string') {
+      const ms = Date.parse(value);
+      if (Number.isFinite(ms)) return ms;
+    }
+    return 'bad';
+  }
+
+  /** 目标文件在上次读过之后是否被别处改过；返回一句给人看的原因。 */
+  private staleReason(abs: string, expected: number | null): string | null {
+    if (!existsSync(abs)) return null;
+    const current = this.stamp(abs);
+    if (expected !== null && Math.abs(current.mtimeMs - expected) > 1) {
+      return `修改时间不是你期望的那个（现在是 ${new Date(current.mtimeMs).toISOString()}）`;
+    }
+    const prior = this.seen.get(abs);
+    if (prior && (prior.mtimeMs !== current.mtimeMs || prior.size !== current.size)) {
+      return `上次读过之后被别处改过（读到 ${prior.size} 字节 / ${new Date(prior.mtimeMs).toISOString()}，`
+        + `现在是 ${current.size} 字节 / ${new Date(current.mtimeMs).toISOString()}）`;
+    }
+    return null;
+  }
+
   // ── 工具实现 ────────────────────────────────────────────────────────────
 
   private readFile(args: Record<string, unknown>): WorkToolResult {
@@ -298,7 +341,8 @@ export class WorkspaceTools {
     const abs = this.locate(rel, 'read');
     if (!existsSync(abs)) return { text: `[工具错误] 没有这个文件：${rel}`, ok: false };
     if (statSync(abs).isDirectory()) return { text: `[工具错误] ${rel} 是文件夹，用 list_dir 看它。`, ok: false };
-    const size = statSync(abs).size;
+    const before = this.stamp(abs);
+    const size = before.size;
     const truncated = size > this.maxReadBytes;
     let bytes: Buffer;
     if (truncated) {
@@ -330,7 +374,12 @@ export class WorkspaceTools {
     const tail = end < total
       ? `\n…还有 ${total - end} 行，用 offset=${end + 1} 继续读。`
       : truncated ? '\n…文件比这更大，剩下的部分用 run_powershell 分段看。' : '';
-    return { text: clip(`${head}\n${body}${tail}`, this.maxOutputChars), ok: true };
+    this.seen.set(abs, before);
+    return {
+      text: clip(`${head}\n${body}${tail}`, this.maxOutputChars),
+      ok: true,
+      read: relative(this.cwd, abs).split(sep).join('/'),
+    };
   }
 
   private writeFile(args: Record<string, unknown>): WorkToolResult {
@@ -338,9 +387,29 @@ export class WorkspaceTools {
     const content = typeof args.content === 'string' ? args.content : '';
     const abs = this.locate(rel, 'write');
     if (existsSync(abs) && statSync(abs).isDirectory()) return { text: `[工具错误] ${rel} 是文件夹，不能当文件写。`, ok: false };
+    const expected = this.expectedMtime(args.expected_mtime);
+    if (expected === 'bad') return { text: '[工具错误] expected_mtime 不是合法时间（给 ISO 时间或毫秒时间戳）。', ok: false };
+    if (existsSync(abs)) {
+      // 已经存在的文件必须先读过：没有基线就没法判断有没有被别人改过。
+      if (!this.seen.has(abs)) {
+        return {
+          text: `[工具错误] ${rel} 已经存在，但线程还没读过它；先用 read_file 看一遍，确认不会盖掉别处的改动再写。`,
+          ok: false,
+        };
+      }
+      const stale = this.staleReason(abs, expected);
+      if (stale) return { text: `[工具错误] ${rel} 已被别处改动：${stale}。请重新 read_file 再写。`, ok: false };
+    } else if (expected !== null) {
+      return { text: `[工具错误] ${rel} 现在不存在，expected_mtime 对不上。`, ok: false };
+    }
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, content, 'utf8');
-    return { text: `已写入 ${rel}（${Buffer.byteLength(content, 'utf8')} 字节）。`, ok: true };
+    this.seen.set(abs, this.stamp(abs));
+    return {
+      text: `已写入 ${rel}（${Buffer.byteLength(content, 'utf8')} 字节）。`,
+      ok: true,
+      changed: { path: relative(this.cwd, abs).split(sep).join('/'), action: 'write' },
+    };
   }
 
   private editFile(args: Record<string, unknown>): WorkToolResult {
@@ -351,6 +420,10 @@ export class WorkspaceTools {
     if (!oldText) return { text: '[工具错误] old_string 不能为空。', ok: false };
     const abs = this.locate(rel, 'write');
     if (!existsSync(abs)) return { text: `[工具错误] 没有这个文件：${rel}`, ok: false };
+    const expected = this.expectedMtime(args.expected_mtime);
+    if (expected === 'bad') return { text: '[工具错误] expected_mtime 不是合法时间（给 ISO 时间或毫秒时间戳）。', ok: false };
+    const stale = this.staleReason(abs, expected);
+    if (stale) return { text: `[工具错误] ${rel} 已被别处改动：${stale}。请重新 read_file 再改。`, ok: false };
     const previous = readFileSync(abs, 'utf8');
     const count = previous.split(oldText).length - 1;
     if (count === 0) return { text: `[工具错误] ${rel} 里找不到 old_string，先用 read_file 确认原文。`, ok: false };
@@ -359,7 +432,12 @@ export class WorkspaceTools {
     }
     const next = replaceAll ? previous.split(oldText).join(newText) : previous.replace(oldText, () => newText);
     writeFileSync(abs, next, 'utf8');
-    return { text: `已改 ${rel}（替换 ${replaceAll ? count : 1} 处）。`, ok: true };
+    this.seen.set(abs, this.stamp(abs));
+    return {
+      text: `已改 ${rel}（替换 ${replaceAll ? count : 1} 处）。`,
+      ok: true,
+      changed: { path: relative(this.cwd, abs).split(sep).join('/'), action: 'edit' },
+    };
   }
 
   private listDir(args: Record<string, unknown>): WorkToolResult {

@@ -24,13 +24,15 @@ import type { Language } from 'cortico/core/language.ts';
 import { THREADS_CONFIG_GROUP, readThreadsConfig, type ThreadsConfigSection } from './config.ts';
 import { ThreadPool } from './pool.ts';
 import {
-  Thread, titleOf, ThreadError, type FailureKind, type ThreadProfile, type ToolRunResult,
+  Thread, titleOf, ThreadError, type FailureKind, type ThreadProfile, type ThreadProgress, type ToolRunResult,
 } from './thread.ts';
 import {
   complete, completeTurn, endpointLabel, resolveEndpoint, type AgentMessage, type ModelMessage, type ModelUsage,
   type ToolSpec, type TurnResult,
 } from './model.ts';
 import { WorkspaceTools, type WorkToolSpec } from './workspace.ts';
+import { chargeFor } from './pricing.ts';
+import { composeResumeTask } from './resume.ts';
 
 export const THREADS_REPORT = 'threads.report';
 export const THREADS_ERROR = 'threads.error';
@@ -64,6 +66,8 @@ interface QueuedTask {
   title: string;
   profile: ThreadProfile;
   cwd: string;
+  /** 这次任务手动指定的步数上限；省略时用设置里的默认值。 */
+  maxSteps?: number;
 }
 
 interface StoredThread {
@@ -110,6 +114,8 @@ export const THREADS_TOOL_SPECS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
       + 'profile 选档：think（默认）只思考、只写文字；work 能在 cwd 里读文件、写文件、改文件、列目录、按内容搜索、跑 PowerShell。'
       + '要读一个现成文件、跑命令看结果、整理目录，就用 work 并给 cwd；只是写字、想方案、比较，用 think。'
       + 'cwd 是 work 档的根目录，省略则用你的工作区；线程绝对不许越出它，也读不到 .env、密钥、凭据，碰不到键鼠和发消息通道。'
+      + 'max_steps 可选：这次任务最多几步工具调用，省略用设置里的上限（默认 24）；快用完时它会先交一版中间结果再失败。'
+      + 'resume_from 可选：接续某条没做完的线程（如 t2），会带上它的原任务、已读/已改文件与中间结果。'
       + 'text 写清楚要做什么、交付什么；title 是给人看的一行小标题，可省。'
       + '线程完成后会有一条回报，你用自己的口吻把结果告诉对方，别提前替它编答案。',
     tags: ['flow', 'write'],
@@ -127,6 +133,16 @@ export const THREADS_TOOL_SPECS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
         cwd: {
           type: 'string',
           description: '仅 work 档：工作目录，绝对路径或相对部署目录。省略则用你的工作区。',
+        },
+        max_steps: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 64,
+          description: '可选：这次任务最多几步工具调用。省略用设置里的上限（默认 24）；快用完时会自动放宽一次，仍不够就交中间结果。',
+        },
+        resume_from: {
+          type: 'string',
+          description: '可选：接续哪条线程（如 t2）没做完的活。会带上它的原任务、已读/已改文件和中间结果，并默认沿用它的档位与目录。',
         },
       },
       required: ['text'],
@@ -209,6 +225,8 @@ export class ThreadsWorld implements World {
   private readonly threads = new Map<string, Thread>();
   /** 每条 work 线程一个执行器，按 cwd 缓存；线程换目录时重建。 */
   private readonly workspaces = new Map<string, { cwd: string; tools: WorkspaceTools }>();
+  /** 最近一次任务的进度；线程停掉后仍保留，供「接着做」用。 */
+  private readonly progressCache = new Map<string, ThreadProgress>();
   private readonly stateFile: string;
   private seq = 0;
   private host: WorldHost | null = null;
@@ -321,6 +339,7 @@ export class ThreadsWorld implements World {
     this.pool.clear();
     this.threads.clear();
     this.workspaces.clear();
+    this.progressCache.clear();
     this.seq = 0;
     try {
       host.log.info('多线程：World 启动', { state: this.stateFile, work: this.config.allowWork });
@@ -376,6 +395,7 @@ export class ThreadsWorld implements World {
     }
     this.threads.clear();
     this.workspaces.clear();
+    this.progressCache.clear();
     this.pool.clear();
     try {
       host?.log.info('多线程：World 停止');
@@ -394,41 +414,70 @@ export class ThreadsWorld implements World {
         ? `线程池初始化失败：${this.initError}。可以看 core.log 里「多线程：初始化失败」那行。`
         : '线程池正在启动，请过一两秒再试。';
     }
-    const text = typeof args.text === 'string' ? args.text.trim() : '';
-    if (!text) return 'thread_ask 需要 text：要做什么。';
-    if (text.length > TASK_MAX) return `任务太长了（${text.length} 字符），请压缩到 ${TASK_MAX} 以内，或先写进文件再让线程读。`;
-    const title = typeof args.title === 'string' && args.title.trim() ? titleOf(args.title, 40) : titleOf(text);
-    const cfg = this.config;
-    let profile: ThreadProfile = args.profile === 'work' ? 'work' : 'think';
+    const baseText = typeof args.text === 'string' ? args.text.trim() : '';
+    if (!baseText) return 'thread_ask 需要 text：要做什么。';
+    if (baseText.length > TASK_MAX) return `任务太长了（${baseText.length} 字符），请压缩到 ${TASK_MAX} 以内，或先写进文件再让线程读。`;
+    const resumeFrom = typeof args.resume_from === 'string' ? args.resume_from.trim() : '';
+    const resume = resumeFrom ? this.progressOf(resumeFrom) : null;
+    if (resumeFrom && !resume) return `没有 ${resumeFrom} 的进度记录，接不上。可以用 thread_list 看现有线程。`;
+    const explicitProfile: ThreadProfile | null = args.profile === 'work' || args.profile === 'think' ? args.profile : null;
+    let profile: ThreadProfile = explicitProfile ?? (resume?.profile === 'work' ? 'work' : 'think');
     let cwd = '';
     let downgraded = '';
+    const cfg = this.config;
     if (profile === 'work') {
       if (!cfg.allowWork) {
         profile = 'think';
         downgraded = '（work 档已在设置里关闭，这次降为只思考）';
       } else {
-        const dir = this.resolveWorkDir(args.cwd);
+        const cwdArg = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd : (resume?.cwd || undefined);
+        const dir = this.resolveWorkDir(cwdArg);
         if (!dir.ok) return dir.error;
         cwd = dir.dir;
       }
     }
+    let text = baseText;
+    let resumeNote = '';
+    if (resume) {
+      // 「# 这次要做的」必须完整保留；原任务与进度按剩余预算缩短。
+      text = composeResumeTask({
+        resumeFrom,
+        resume,
+        baseText,
+        progressLines: this.progressLines(resume),
+        maxLength: TASK_MAX,
+      });
+      resumeNote = `，接续 ${resumeFrom} 的进度`;
+    }
+    const title = typeof args.title === 'string' && args.title.trim()
+      ? titleOf(args.title, 40)
+      : resume
+        ? titleOf(`${resume.title || baseText}（续）`)
+        : titleOf(baseText);
     this.syncPool(cfg);
     const plan = this.pool.plan();
-    const task: QueuedTask = { text, title, profile, cwd };
+    const requestedSteps = Number(args.max_steps);
+    const maxSteps = Number.isFinite(requestedSteps) && requestedSteps > 0
+      ? Math.min(64, Math.max(1, Math.floor(requestedSteps)))
+      : undefined;
+    const task: QueuedTask = { text, title, profile, cwd, ...(maxSteps ? { maxSteps } : {}) };
     if (plan.kind === 'queue') {
       const position = this.pool.enqueue(task);
       this.saveSoon();
-      return `池子满了（${this.pool.counts.running} 忙 / ${this.pool.counts.idle} 闲 / 上限 ${cfg.maxThreads}），已排队：第 ${position} 位，标题「${title}」${downgraded}。空出来就会自动开工，不用再问。`;
+      return `池子满了（${this.pool.counts.running} 忙 / ${this.pool.counts.idle} 闲 / 上限 ${cfg.maxThreads}），已排队：第 ${position} 位，标题「${title}」${resumeNote}${downgraded}。空出来就会自动开工，不用再问。`;
     }
     const thread = plan.kind === 'reuse' ? this.threads.get(plan.threadId) : this.spawnThread();
     if (!thread) return '找不到空闲线程，请稍后再试。';
     this.pool.assign(thread.id);
-    thread.start(text, title, { profile, cwd });
+    thread.start(text, title, { profile, cwd, maxSteps });
     this.ensureReserve();
     this.saveSoon();
-    this.host.log.debug('多线程：派活', { thread: thread.id, title, plan: plan.kind, profile, cwd: cwd || undefined });
+    this.host.log.debug('多线程：派活', {
+      thread: thread.id, title, plan: plan.kind, profile, cwd: cwd || undefined, maxSteps, resumeFrom: resumeFrom || undefined,
+    });
     const mode = profile === 'work' ? `work 档，工作目录 ${cwd}` : 'think 档';
-    return `已交给 ${thread.id}（${plan.kind === 'reuse' ? '复用了空闲线程' : '新开了一条线程'}），${mode}，标题「${title}」${downgraded}。池子：${this.pool.counts.running} 忙 / ${this.pool.counts.idle} 闲 / 上限 ${cfg.maxThreads}，排队 ${this.pool.counts.queued}。完成后会有回报。`;
+    const stepsNote = maxSteps ? `，步数上限 ${maxSteps}` : `，步数上限 ${cfg.maxSteps}`;
+    return `已交给 ${thread.id}（${plan.kind === 'reuse' ? '复用了空闲线程' : '新开了一条线程'}），${mode}${stepsNote}，标题「${title}」${resumeNote}${downgraded}。池子：${this.pool.counts.running} 忙 / ${this.pool.counts.idle} 闲 / 上限 ${cfg.maxThreads}，排队 ${this.pool.counts.queued}。完成后会有回报。`;
   }
 
   private toolTell(args: Record<string, unknown>): string {
@@ -468,11 +517,18 @@ export class ThreadsWorld implements World {
         : 'think';
       const last = thread.lastReply ? ` · 最近：${clip(thread.lastReply.replace(/\s+/g, ' '), 60)}` : '';
       const failure = thread.failureKind ? ` · 上次失败：${KIND_LABEL[thread.failureKind]}` : '';
-      const tools = thread.steps > 0 ? ` · 步骤 ${thread.steps}，工具 ${thread.toolCalls} 次` : '';
+      const tools = thread.steps > 0
+        ? ` · 步骤 ${thread.steps}${thread.stepLimit ? `/${thread.stepLimit}` : ''}，工具 ${thread.toolCalls} 次`
+        : '';
+      const readCount = thread.readFiles.length;
+      const changedCount = new Set(thread.changedFiles.map((file) => file.path)).size;
+      const touched = readCount || changedCount
+        ? ` · 读 ${readCount} / 改 ${changedCount} 个文件`
+        : '';
       const recent = thread.recentTools.length
         ? ` · 刚用 ${thread.recentTools.slice(-2).map((t) => `${t.name}${t.ok ? '✓' : '✗'}`).join(' ')}`
         : '';
-      return `${thread.id} [${state}] [${scope}] ${thread.title || '（还没接过活）'}${tools}${recent} · 已回 ${thread.replies} 条${failure}${last}`;
+      return `${thread.id} [${state}] [${scope}] ${thread.title || '（还没接过活）'}${tools}${touched}${recent} · 已回 ${thread.replies} 条${failure}${last}`;
     });
     const queued = this.pool.peekQueue(5).map((task, index) => `排队 ${index + 1}. ${task.title}（${task.profile === 'work' ? 'work' : 'think'}）`);
     return [head, ...lines, ...queued].join('\n') || head;
@@ -482,6 +538,8 @@ export class ThreadsWorld implements World {
     const id = typeof args.thread_id === 'string' ? args.thread_id.trim() : '';
     const thread = this.threads.get(id);
     if (!thread) return `没有 ${id} 这条线程。`;
+    // 停掉也要留一份进度：最常见的就是「停掉省钱、过一会儿再接上」。
+    this.progressCache.set(id, thread.progress());
     thread.dispose();
     this.threads.delete(id);
     this.workspaces.delete(id);
@@ -635,8 +693,8 @@ export class ThreadsWorld implements World {
           return;
         }
         this.pool.assign(thread.id);
-        thread.start(task.text, task.title, { profile: task.profile, cwd: task.cwd });
-        this.host?.log.debug('多线程：排队任务开工', { thread: thread.id, title: task.title, profile: task.profile });
+        thread.start(task.text, task.title, { profile: task.profile, cwd: task.cwd, maxSteps: task.maxSteps });
+        this.host?.log.debug('多线程：排队任务开工', { thread: thread.id, title: task.title, profile: task.profile, maxSteps: task.maxSteps });
       } catch (error) {
         this.pool.enqueue(task);
         this.host?.log.error('多线程：排队任务开工失败', { err: error });
@@ -693,24 +751,69 @@ export class ThreadsWorld implements World {
   private reportUsage(usage: ModelUsage | undefined, model: string, threadId: string): void {
     if (!usage || !this.host?.reportUsage) return;
     try {
-      this.host.reportUsage(usage, { model, label: `线程 ${threadId}` });
+      // 带上价格快照，用量页才不会把「线程」这一组算成「未知」。模型不在价格表里就不报价。
+      const charge = chargeFor(model, usage);
+      this.host.reportUsage(usage, {
+        model,
+        label: `线程 ${threadId}`,
+        ...(charge ? { charges: [charge] } : {}),
+      } as Parameters<WorldHost['reportUsage']>[1]);
     } catch {
       /* 记账失败不影响这次回复 */
     }
   }
 
+  /** 「这次改了哪些文件」的一行说明；没有改动返回空串。 */
+  private changedLine(thread: Thread): string {
+    if (thread.changedFiles.length === 0) return '';
+    const actions = new Map<string, 'write' | 'edit'>();
+    for (const file of thread.changedFiles) actions.set(file.path, file.action);
+    const parts = [...actions].map(([path, action]) => `${path}（${action === 'write' ? '写入' : '修改'}）`);
+    return `已改文件：${parts.slice(0, 12).join('、')}${parts.length > 12 ? ` 等 ${parts.length} 个` : ''}`;
+  }
+
+  /** 取一条线程刚做完（或做失败）的进度；线程停掉后仍能从缓存里拿到。 */
+  private progressOf(id: string): ThreadProgress | null {
+    const thread = this.threads.get(id);
+    return thread ? thread.progress() : (this.progressCache.get(id) ?? null);
+  }
+
+  /** 进度记录的文本形式：给失败回报和 resume 共用。 */
+  private progressLines(progress: ThreadProgress): string[] {
+    const lines = [
+      `进度：已用 ${progress.steps} 步 / ${progress.toolCalls} 次工具调用${progress.stepExtensions ? `（步数自动放宽过 ${progress.stepExtensions} 次）` : ''}`,
+    ];
+    if (progress.read.length) {
+      lines.push(`已读文件：${progress.read.slice(0, 12).join('、')}${progress.read.length > 12 ? ` 等 ${progress.read.length} 个` : ''}`);
+    }
+    if (progress.changed.length) {
+      const parts = progress.changed.slice(0, 12).map((file) => `${file.path}（${file.action === 'write' ? '写入' : '修改'}）`);
+      lines.push(`已改文件：${parts.join('、')}${progress.changed.length > 12 ? ` 等 ${progress.changed.length} 个` : ''}`);
+    }
+    if (progress.recentTools.length) {
+      lines.push(`最近工具：${progress.recentTools.map((tool) => `${tool.name}${tool.ok ? '✓' : '✗'}`).join('、')}`);
+    }
+    if (progress.partial) lines.push(`中间结果：${clip(progress.partial, 1500)}`);
+    return lines;
+  }
+
   private async onReply(thread: Thread, reply: string, input: string): Promise<void> {
     this.saveSoon();
+    this.progressCache.set(thread.id, thread.progress(reply));
     this.host?.log.info('多线程：线程完成', {
-      thread: thread.id, title: thread.title, profile: thread.profile, steps: thread.steps, tools: thread.toolCalls, chars: reply.length,
+      thread: thread.id, title: thread.title, profile: thread.profile, steps: thread.steps, tools: thread.toolCalls,
+      changed: thread.changedFiles.length, chars: reply.length,
     });
-    const text = `[后台线程 ${thread.id} 完成] ${thread.title}\n${clip(reply, REPORT_MAX)}`;
+    const changed = this.changedLine(thread);
+    const text = `[后台线程 ${thread.id} 完成] ${thread.title}\n${clip(reply, REPORT_MAX)}${changed ? `\n${changed}` : ''}`;
     await this.push(THREADS_REPORT, text, {
       thread: thread.id,
       title: thread.title,
       profile: thread.profile,
       steps: thread.steps,
       toolCalls: thread.toolCalls,
+      ...(changed ? { changed: thread.changedFiles.map((file) => ({ path: file.path, action: file.action })) } : {}),
+      ...(thread.stepExtensions ? { stepExtensions: thread.stepExtensions } : {}),
       input: clip(input, 500),
       reply: clip(reply, REPORT_MAX),
     });
@@ -719,17 +822,37 @@ export class ThreadsWorld implements World {
   private async onError(thread: Thread, error: ThreadError, input: string): Promise<void> {
     this.saveSoon();
     const kind = thread.failureKind ?? error.kind ?? 'unknown';
+    const partial = typeof error.partial === 'string' ? error.partial.trim() : '';
+    const progress = thread.progress(partial);
+    this.progressCache.set(thread.id, progress);
     this.host?.log.warn('多线程：线程失败', {
-      thread: thread.id, title: thread.title, profile: thread.profile, kind, error: error.message,
+      thread: thread.id, title: thread.title, profile: thread.profile, kind,
+      steps: thread.steps, tools: thread.toolCalls, read: thread.readFiles.length,
+      changed: thread.changedFiles.length, error: error.message,
     });
-    const text = `[后台线程 ${thread.id} 失败] ${thread.title}\n类别：${KIND_LABEL[kind] ?? kind}\n原因：${clip(error.message, 500)}`;
-    await this.push(THREADS_ERROR, text, {
+    const lines = [
+      `[后台线程 ${thread.id} 失败] ${thread.title}`,
+      `类别：${KIND_LABEL[kind] ?? kind}`,
+      `原因：${clip(error.message, 500)}`,
+      ...this.progressLines(progress),
+    ];
+    await this.push(THREADS_ERROR, lines.join('\n'), {
       thread: thread.id,
       title: thread.title,
       profile: thread.profile,
       kind,
       steps: thread.steps,
       toolCalls: thread.toolCalls,
+      ...(thread.changedFiles.length ? { changed: thread.changedFiles.map((file) => ({ path: file.path, action: file.action })) } : {}),
+      ...(thread.stepExtensions ? { stepExtensions: thread.stepExtensions } : {}),
+      ...(partial ? { partial: clip(partial, 1500) } : {}),
+      progress: {
+        ...progress,
+        read: progress.read.slice(0, 20),
+        changed: progress.changed.slice(0, 20),
+        lastReply: clip(progress.lastReply, 1000),
+        partial: clip(progress.partial, 1500),
+      },
       input: clip(input, 500),
       error: clip(error.message, 500),
     });
@@ -843,6 +966,8 @@ export class ThreadsWorld implements World {
   private async panelStop(id: string): Promise<{ ok: boolean; snapshot?: Record<string, unknown>; error?: string }> {
     const thread = this.threads.get(id);
     if (!thread) return { ok: false, error: `没有 ${id} 这条线程` };
+    // 面板停掉也留一份进度，便于之后 resume_from 接上。
+    this.progressCache.set(id, thread.progress());
     thread.dispose();
     this.threads.delete(id);
     this.workspaces.delete(id);

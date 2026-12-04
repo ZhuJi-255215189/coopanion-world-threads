@@ -24,14 +24,32 @@ function fakeServer(delayMs = 0) {
       const lastUser = [...items].reverse().find((item) => item.type === 'message' && item.role === 'user');
       const userText = lastUser?.content?.find?.((part) => part.type === 'input_text')?.text ?? '';
       const toolOutput = [...items].reverse().find((item) => item.type === 'function_call_output');
+      const hasTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
+      if (userText.includes('超时测试') && toolOutput) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end('{"error":{"message":"boom"}}');
+        return;
+      }
       let output;
-      if (Array.isArray(parsed.tools) && parsed.tools.length > 0 && !toolOutput) {
+      if (hasTools && !toolOutput) {
         // work 档第一次请求：按任务内容决定调哪个工具。
         let name = 'read_file';
         let args = { path: 'sample.txt' };
         if (userText.includes('.env')) {
           name = 'read_file';
           args = { path: '.env' };
+        } else if (userText.includes('接着写')) {
+          name = 'write_file';
+          args = { path: 'written-part2.txt', content: '续写内容\n' };
+        } else if (userText.includes('写文件')) {
+          name = 'write_file';
+          args = { path: 'written-by-thread.txt', content: '线程写的\n' };
+        } else if (userText.includes('超时测试')) {
+          name = 'read_file';
+          args = { path: 'sample.txt' };
+        } else if (userText.includes('一直读')) {
+          name = 'read_file';
+          args = { path: 'sample.txt' };
         } else if (userText.includes('列目录')) {
           name = 'list_dir';
           args = {};
@@ -40,8 +58,20 @@ function fakeServer(delayMs = 0) {
           args = { command: 'Write-Output "from-shell"' };
         }
         output = [{ type: 'function_call', call_id: `call_${requests.length}`, name, arguments: JSON.stringify(args) }];
-      } else if (toolOutput) {
-        output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `工具返回：${toolOutput.output}` }] }];
+      } else if (hasTools && toolOutput) {
+        // 工具结果回来之后：一直读的任务继续要工具，其它任务收尾。
+        if (userText.includes('一直读')) {
+          output = [{ type: 'function_call', call_id: `call_${requests.length}`, name: 'read_file', arguments: JSON.stringify({ path: 'sample.txt' }) }];
+        } else if (userText.includes('接着写')) {
+          output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '续写好了' }] }];
+        } else if (userText.includes('写文件')) {
+          output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '写好了' }] }];
+        } else {
+          output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `工具返回：${toolOutput.output}` }] }];
+        }
+      } else if (!hasTools && toolOutput) {
+        // 步数用完后的收尾请求（不再给工具）：交一版中间结果。
+        output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '中间结果：已经读到一些内容，还差后面的' }] }];
       } else {
         output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `收到：${userText}` }] }];
       }
@@ -71,9 +101,9 @@ function fakeHost() {
   return host;
 }
 
-function worldFor(endpoint, dataDir) {
+function worldFor(endpoint, dataDir, overrides = {}) {
   const def = plugin;
-  const cfg = { ...def.defaults(), enabled: true, maxThreads: 4, reserveIdle: 1, endpoint, model: 'fake', apiKeyEnv: 'THREADS_TEST_KEY', timeoutSec: 20 };
+  const cfg = { ...def.defaults(), enabled: true, maxThreads: 4, reserveIdle: 1, endpoint, model: 'fake', apiKeyEnv: 'THREADS_TEST_KEY', timeoutSec: 20, ...overrides };
   return {
     world: def.create({ id: def.id, cfg, timezone: 'Asia/Shanghai', botName: '大肥鱼', botDir: dataDir, packageDir: dataDir, dataDir, repoRoot: dataDir, secret: () => '', storeSecret: () => {}, persist: () => {}, restart: async () => {} }),
     cfg,
@@ -221,11 +251,120 @@ check('读 .env 被工具拒绝并留下失败记录', !!secretThread && Array.i
 const secretReport = workHost.events.filter((e) => e.type === 'threads.report').at(-1);
 check('模型收到了拒绝原文', !!secretReport && /不能碰|密钥|凭据/.test(secretReport.text), secretReport?.text);
 
-// 面板降级
+// 写文件：完成回报里带「已改文件」
+const writeAsk = await workCall('thread_ask', {
+  text: '写文件 written-by-thread.txt，写一句测试内容',
+  title: '写文件',
+  profile: 'work',
+  cwd: workspaceDir,
+});
+check('写文件任务已交给 work 线程', /已交给/.test(writeAsk) && /步数上限/.test(writeAsk), writeAsk);
+for (let i = 0; i < 100; i++) {
+  if (workHost.events.some((e) => e.type === 'threads.report' && e.meta?.title === '写文件')) break;
+  await sleep(50);
+}
+const writeReport = workHost.events.find((e) => e.type === 'threads.report' && e.meta?.title === '写文件');
+check('work 线程回报带已改文件', !!writeReport && /已改文件/.test(writeReport.text)
+  && writeReport.text.includes('written-by-thread.txt'), writeReport?.text);
+check('事件 meta 带 changed 清单', Array.isArray(writeReport?.meta?.changed)
+  && writeReport.meta.changed.some((c) => String(c.path).includes('written-by-thread')), JSON.stringify(writeReport?.meta));
+
+// 接续一条线程：新任务自动带上它的原任务与进度
+const resumeAsk = await workCall('thread_ask', {
+  resume_from: writeReport.meta.thread,
+  text: '接着写下一段',
+  title: '续写',
+});
+check('能接续线程的进度', /接续 t\d+ 的进度/.test(resumeAsk), resumeAsk);
+for (let i = 0; i < 100; i++) {
+  if (workHost.events.some((e) => e.type === 'threads.report' && e.meta?.title === '续写')) break;
+  await sleep(50);
+}
+const resumeThread = workWorld.snapshot().threads.find((t) => t.title.includes('续写'));
+check('续写任务带上了原任务与上次进度', !!resumeThread && /# 原任务/.test(resumeThread.task)
+  && resumeThread.task.includes('written-by-thread.txt'), resumeThread?.task);
+const resumeReport = workHost.events.find((e) => e.type === 'threads.report' && e.meta?.title === '续写');
+check('续写回报带已改文件', !!resumeReport && /written-part2\.txt/.test(resumeReport.text), resumeReport?.text);
+
+// 失败（HTTP 500）也要交回进度记录，便于决定要不要接力
+const timeoutAsk = await workCall('thread_ask', {
+  text: '超时测试：读 sample.txt 然后继续',
+  title: '超时',
+  profile: 'work',
+  cwd: workspaceDir,
+});
+check('失败任务已交给 work 线程', /已交给/.test(timeoutAsk), timeoutAsk);
+for (let i = 0; i < 240; i++) {
+  if (workHost.events.some((e) => e.type === 'threads.error' && e.meta?.title === '超时')) break;
+  await sleep(50);
+}
+const timeoutError = workHost.events.find((e) => e.type === 'threads.error' && e.meta?.title === '超时');
+check('失败回报带进度、已读文件与中间记录', !!timeoutError
+  && /进度：已用 \d+ 步/.test(timeoutError.text)
+  && /已读文件：sample\.txt/.test(timeoutError.text)
+  && Array.isArray(timeoutError.meta?.progress?.read)
+  && timeoutError.meta.progress.read.includes('sample.txt'), timeoutError?.text);
+
+// 步数上限：先自动放宽，仍做不完就交中间结果失败
+const stepAsk = await workCall('thread_ask', {
+  text: '一直读 sample.txt，直到做完',
+  title: '一直读',
+  profile: 'work',
+  cwd: workspaceDir,
+  max_steps: 2,
+});
+check('步数上限可手动指定', /步数上限 2/.test(stepAsk), stepAsk);
+for (let i = 0; i < 240; i++) {
+  if (workHost.events.some((e) => e.type === 'threads.error' && e.meta?.title === '一直读')) break;
+  await sleep(50);
+}
+const stepError = workHost.events.find((e) => e.type === 'threads.error' && e.meta?.title === '一直读');
+check('步骤超限回报带进度与中间结果', !!stepError
+  && /类别：步骤超限/.test(stepError.text) && /进度：已用 \d+ 步 \/ \d+ 次工具调用/.test(stepError.text)
+  && /中间结果：/.test(stepError.text), stepError?.text);
+check('步骤超限前自动放宽过步数', stepError?.meta?.stepExtensions === 2, JSON.stringify(stepError?.meta));
+
+// 停掉的线程也要留下进度，能再接上
+const stopId = resumeThread.id;
+const stopMsg = await workCall('thread_stop', { thread_id: stopId });
+check('停掉线程后仍保留进度', /已停掉/.test(stopMsg), stopMsg);
+const resumeAfterStop = await workCall('thread_ask', {
+  resume_from: stopId,
+  text: '停掉后再接一次',
+  title: '停后接续',
+});
+check('停掉的线程也能接上进度', /接续 t\d+ 的进度/.test(resumeAfterStop), resumeAfterStop);
+for (let i = 0; i < 100; i++) {
+  if (workHost.events.some((e) => e.type === 'threads.report' && e.meta?.title === '停后接续')) break;
+  await sleep(50);
+}
+const afterStopThread = workWorld.snapshot().threads.find((t) => t.title.includes('停后接续'));
+check('停后接续仍带原任务与进度', !!afterStopThread && /# 原任务/.test(afterStopThread.task)
+  && /written-part2\.txt/.test(afterStopThread.task), afterStopThread?.task);
+
+// 面板停线程那条路也要能接上
 const panel = workWorld.webUi('zh');
-const downgraded = await panel.invoke('live', 'downgrade', [workThread.id]);
+const panelStopTarget = workWorld.snapshot().threads.find((t) => t.profile === 'work');
+const panelStopped = await panel.invoke('live', 'stop', [panelStopTarget.id]);
+check('面板能停掉 work 线程', panelStopped.ok === true, JSON.stringify(panelStopped));
+const resumeAfterPanelStop = await workCall('thread_ask', {
+  resume_from: panelStopTarget.id,
+  text: '面板停掉后再接一次',
+  title: '面板停后接续',
+});
+check('面板停掉的线程也能接上', /接续 t\d+ 的进度/.test(resumeAfterPanelStop), resumeAfterPanelStop);
+for (let i = 0; i < 100; i++) {
+  if (workHost.events.some((e) => e.type === 'threads.report' && e.meta?.title === '面板停后接续')) break;
+  await sleep(50);
+}
+const afterPanelStopThread = workWorld.snapshot().threads.find((t) => t.title.includes('面板停后接续'));
+check('面板停后接续带原任务', !!afterPanelStopThread && /# 原任务/.test(afterPanelStopThread.task), afterPanelStopThread?.task);
+
+// 面板降级（用当前仍存在的一条 work 线程）
+const downgradeTarget = workWorld.snapshot().threads.find((t) => t.profile === 'work');
+const downgraded = await panel.invoke('live', 'downgrade', [downgradeTarget.id]);
 check('面板能把 work 线程降级为 think', downgraded.ok === true
-  && downgraded.snapshot.threads.find((t) => t.id === workThread.id)?.profile === 'think', JSON.stringify(downgraded));
+  && downgraded.snapshot.threads.find((t) => t.id === downgradeTarget.id)?.profile === 'think', JSON.stringify(downgraded));
 
 await workWorld.stop();
 server.close();

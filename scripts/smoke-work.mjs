@@ -90,7 +90,7 @@ console.log(`\n${elapsed}s 后收到 ${event.type}：\n${event.text}`);
 console.log('\nmeta：', JSON.stringify(event.meta));
 const thread = world.snapshot().threads.find((item) => item.id === event.meta?.thread);
 console.log('\n线程快照：', JSON.stringify(thread, null, 2));
-console.log(`\n用量：${host.usage.length} 次；文件开头（供人工核对）：${expected.slice(0, 30)}…`);
+console.log(`\n用量：${host.usage.length} 次；带价格：${host.usage.filter((u) => Array.isArray(u.opts?.charges) && u.opts.charges.length > 0).length} 次；文件开头（供人工核对）：${expected.slice(0, 30)}…`);
 await world.stop();
 
 if (event.type !== 'threads.report') {

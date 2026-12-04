@@ -108,7 +108,7 @@ function makeWorkThread({ turn, callTool, tools = [{ name: 'read_file', descript
     toolSpecs: () => tools,
     maxSteps: () => maxSteps,
     onReply: (self, reply) => { replies.push(reply); },
-    onError: (self, error) => { errors.push({ kind: error.kind, message: error.message }); },
+    onError: (self, error) => { errors.push({ kind: error.kind, message: error.message, partial: error.partial }); },
     onIdle: () => idleResolve(),
     historyTurns: () => historyTurns,
   });
@@ -169,17 +169,67 @@ test('work 档：模型返回空 → 失败类别 empty', async () => {
   assert.equal(h.errors[0].kind, 'empty');
 });
 
-test('work 档：工具步数超限 → 失败类别 steps', async () => {
-  let n = 0;
+test('work 档：步数用尽且没有进展 → 先交中间结果再失败', async () => {
   const h = makeWorkThread({
     maxSteps: 2,
-    turn: () => ({ text: '', toolCalls: [{ id: `c${++n}`, name: 'read_file', arguments: '{}' }] }),
-    callTool: async () => ({ text: 'ok', ok: true }),
+    turn: (n) => n <= 2
+      ? { text: '', toolCalls: [{ id: `c${n}`, name: 'read_file', arguments: '{}' }] }
+      // 收尾调用：不带工具，要它把已知的东西交出来。
+      : { text: '读到 A，还差 B', toolCalls: [] },
+    callTool: async () => ({ text: '[工具错误] 读不到', ok: false }),
   });
   h.thread.start('一直读', undefined, { profile: 'work', cwd: 'C:/tmp/work' });
   await h.waitIdle();
   assert.equal(h.errors[0].kind, 'steps');
   assert.match(h.errors[0].message, /超过 2 步/);
+  assert.match(h.errors[0].message, /已用 2 步 \/ 2 次工具调用/);
+  assert.equal(h.errors[0].partial, '读到 A，还差 B');
+  assert.equal(h.turns[2].tools.length, 0, '收尾调用不应再给工具');
+});
+
+test('work 档：有进展时步数自动放宽，不会半路作废', async () => {
+  const h = makeWorkThread({
+    maxSteps: 2,
+    turn: (n) => n <= 3
+      ? { text: '', toolCalls: [{ id: `c${n}`, name: 'write_file', arguments: '{}' }] }
+      : { text: '写完了', toolCalls: [] },
+    callTool: async () => ({ text: 'ok', ok: true, changed: { path: 'a.md', action: 'write' } }),
+  });
+  h.thread.start('写文件', undefined, { profile: 'work', cwd: 'C:/tmp/work' });
+  await h.waitIdle();
+  assert.deepEqual(h.replies, ['写完了']);
+  assert.equal(h.thread.stepExtensions, 1);
+  assert.ok(h.thread.stepLimit > 2);
+  assert.equal(h.thread.changedFiles.length, 3);
+  assert.equal(h.thread.snapshot().changed.length, 3);
+});
+
+test('work 档：进度记录带已读、已改与中间结果', async () => {
+  const h = makeWorkThread({
+    turn: (n) => n === 1
+      ? {
+          text: '',
+          toolCalls: [
+            { id: 'c1', name: 'read_file', arguments: '{"path":"a.md"}' },
+            { id: 'c2', name: 'write_file', arguments: '{"path":"b.md"}' },
+          ],
+        }
+      : { text: '', toolCalls: [] },
+    callTool: async (name) => name === 'read_file'
+      ? { text: '内容', ok: true, read: 'a.md' }
+      : { text: '写好', ok: true, changed: { path: 'b.md', action: 'write' } },
+  });
+  h.thread.start('读并写', undefined, { profile: 'work', cwd: 'C:/tmp/work' });
+  await h.waitIdle();
+
+  const progress = h.thread.progress('中间结果');
+  assert.deepEqual(progress.read, ['a.md']);
+  assert.deepEqual(progress.changed, [{ path: 'b.md', action: 'write' }]);
+  assert.equal(progress.steps, 2);
+  assert.equal(progress.toolCalls, 2);
+  assert.equal(progress.partial, '中间结果');
+  assert.equal(progress.profile, 'work');
+  assert.deepEqual(h.thread.snapshot().readFiles, ['a.md']);
 });
 
 test('work 档：面板降级后，下一步不再给工具，模型只能总结', async () => {

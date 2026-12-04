@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WorkspaceTools } from '../src/workspace.ts';
@@ -136,4 +136,52 @@ test('run_powershell 在 cwd 里跑，能拿到输出；拒绝翻 .env 的命令
 
 test('工作目录必须是存在的目录', () => {
   assert.throws(() => new WorkspaceTools({ cwd: join(tmpdir(), 'definitely-missing-thread-dir') }), /工作目录不存在/);
+});
+
+test('write_file 不会盖掉别处刚改过的文件', async () => {
+  const { cwd } = sandbox();
+  const tools = new WorkspaceTools({ cwd });
+
+  // 已存在但没读过：没有基线，拒绝。
+  const blind = await call(tools, 'write_file', { path: 'note.md', content: '覆盖' });
+  assert.equal(blind.ok, false);
+  assert.match(blind.text, /还没读过/);
+
+  // 读过后允许写，并带回改过的文件。
+  const read = await call(tools, 'read_file', { path: 'note.md' });
+  assert.equal(read.ok, true);
+  const ok = await call(tools, 'write_file', { path: 'note.md', content: '线程写的' });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.changed, { path: 'note.md', action: 'write' });
+
+  // 读 → 别处改了 → 再写必须拒绝，要求重读。
+  await call(tools, 'read_file', { path: 'note.md' });
+  writeFileSync(join(cwd, 'note.md'), '别处改的，更长一些', 'utf8');
+  const stale = await call(tools, 'write_file', { path: 'note.md', content: '又盖' });
+  assert.equal(stale.ok, false);
+  assert.match(stale.text, /已被别处改动/);
+  assert.match(stale.text, /重新 read_file/);
+});
+
+test('expected_mtime 对不上时拒绝写', async () => {
+  const { cwd } = sandbox();
+  const tools = new WorkspaceTools({ cwd });
+  await call(tools, 'read_file', { path: 'note.md' });
+  const mtime = statSync(join(cwd, 'note.md')).mtimeMs;
+  const good = await call(tools, 'write_file', { path: 'note.md', content: 'a', expected_mtime: mtime });
+  assert.equal(good.ok, true);
+  await call(tools, 'read_file', { path: 'note.md' });
+  const bad = await call(tools, 'write_file', { path: 'note.md', content: 'b', expected_mtime: mtime - 10_000 });
+  assert.equal(bad.ok, false);
+  assert.match(bad.text, /修改时间不是你期望的/);
+});
+
+test('edit_file 在文件被别处改过后拒绝', async () => {
+  const { cwd } = sandbox();
+  const tools = new WorkspaceTools({ cwd });
+  await call(tools, 'read_file', { path: 'note.md' });
+  writeFileSync(join(cwd, 'note.md'), '# 标题\n第一行\n第二行\n别处加的\n', 'utf8');
+  const edited = await call(tools, 'edit_file', { path: 'note.md', old_string: '第一行', new_string: '改过' });
+  assert.equal(edited.ok, false);
+  assert.match(edited.text, /已被别处改动/);
 });

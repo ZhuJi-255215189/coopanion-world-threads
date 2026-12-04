@@ -32,11 +32,14 @@ export type FailureKind =
 
 export class ThreadError extends Error {
   readonly kind: FailureKind;
+  /** 失败前抢出来的中间结果（目前只有步数超限会带）。 */
+  readonly partial?: string;
 
-  constructor(kind: FailureKind, message: string) {
+  constructor(kind: FailureKind, message: string, partial?: string) {
     super(message);
     this.name = 'ThreadError';
     this.kind = kind;
+    this.partial = partial;
   }
 }
 
@@ -53,6 +56,28 @@ export interface ToolActivity {
 export interface ToolRunResult {
   text: string;
   ok: boolean;
+  /** 写/改成功后带上目标文件，线程用它累计「这次改了哪些文件」。 */
+  changed?: { path: string; action: 'write' | 'edit' };
+  /** 读成功后带上目标文件，线程用它累计「这次读到了哪些」。 */
+  read?: string;
+}
+
+/** 一条线程这次任务留下的进度；失败时交回 World，用来拼回报、也用来接力。 */
+export interface ThreadProgress {
+  task: string;
+  title: string;
+  profile: ThreadProfile;
+  cwd: string;
+  steps: number;
+  toolCalls: number;
+  stepExtensions: number;
+  changed: Array<{ path: string; action: 'write' | 'edit' }>;
+  read: string[];
+  recentTools: Array<{ name: string; ok: boolean }>;
+  /** 已经产出的最后一段文本（模型中途说过的，或收尾时交的中间结果）。 */
+  lastReply: string;
+  /** 失败前抢出来的中间结果。 */
+  partial: string;
 }
 
 export interface ThreadHooks {
@@ -89,6 +114,14 @@ export interface ThreadSnapshot {
   steps: number;
   toolCalls: number;
   tools: ToolActivity[];
+  /** 这条任务里线程写/改过的文件；主流程据此判断自己有没有被盖。 */
+  changed: Array<{ path: string; action: 'write' | 'edit'; at: number }>;
+  /** 这条任务里读过的文件；失败时交给主流程判断做到哪一步。 */
+  readFiles: string[];
+  /** 这次任务被自动放宽过几次步数。 */
+  stepExtensions: number;
+  /** 这次任务当前生效的步数上限。 */
+  stepLimit: number;
   replies: number;
   pending: number;
   lastReply: string;
@@ -96,6 +129,11 @@ export interface ThreadSnapshot {
   failureKind: FailureKind | null;
   history: number;
 }
+
+/** 步数用满时的自动放宽：每次至少 +8 或 +50%，最多两次，硬上限 64。 */
+const STEP_EXTEND_MIN = 8;
+const STEP_EXTEND_TIMES = 2;
+const STEP_HARD_CAP = 64;
 
 const trim = (text: string, max: number): string => {
   const clean = text.replace(/\s+/g, ' ').trim();
@@ -123,6 +161,14 @@ export class Thread {
   steps = 0;
   toolCalls = 0;
   recentTools: ToolActivity[] = [];
+  /** 这次任务里写/改过的文件（按发生顺序）。 */
+  changedFiles: Array<{ path: string; action: 'write' | 'edit'; at: number }> = [];
+  /** 这次任务里读过的文件（按发生顺序，去重）。 */
+  readFiles: string[] = [];
+  /** 这次任务被自动放宽过几次步数。 */
+  stepExtensions = 0;
+  /** 这次任务当前生效的步数上限；0 表示用配置默认值。 */
+  stepLimit = 0;
   history: ModelMessage[] = [];
   private inbox: string[] = [];
   private abort: AbortController | null = null;
@@ -143,7 +189,7 @@ export class Thread {
   }
 
   /** 新任务：清掉旧上下文，从这一句重新开始。忙时按插话处理，不打断当前这轮。 */
-  start(text: string, title?: string, opts: { profile?: ThreadProfile; cwd?: string } = {}): void {
+  start(text: string, title?: string, opts: { profile?: ThreadProfile; cwd?: string; maxSteps?: number } = {}): void {
     if (this.disposed) return;
     const clean = text.trim();
     if (!clean) return;
@@ -162,6 +208,12 @@ export class Thread {
     this.steps = 0;
     this.toolCalls = 0;
     this.recentTools = [];
+    this.changedFiles = [];
+    this.readFiles = [];
+    this.stepExtensions = 0;
+    this.stepLimit = typeof opts.maxSteps === 'number' && Number.isFinite(opts.maxSteps)
+      ? Math.max(1, Math.floor(opts.maxSteps))
+      : 0;
     this.inbox = [clean];
     void this.pump();
   }
@@ -206,12 +258,36 @@ export class Thread {
       steps: this.steps,
       toolCalls: this.toolCalls,
       tools: this.recentTools.slice(-4),
+      changed: this.changedFiles.map((file) => ({ ...file })),
+      readFiles: this.readFiles.slice(),
+      stepExtensions: this.stepExtensions,
+      stepLimit: this.stepLimit,
       replies: this.replies,
       pending: this.inbox.length,
       lastReply: trim(this.lastReply, 240),
       lastError: trim(this.lastError, 240),
       failureKind: this.failureKind,
       history: this.history.length,
+    };
+  }
+
+  /** 这次任务的进度记录；失败回报和 resume 都用它。 */
+  progress(partial = ''): ThreadProgress {
+    const actions = new Map<string, 'write' | 'edit'>();
+    for (const file of this.changedFiles) actions.set(file.path, file.action);
+    return {
+      task: this.task,
+      title: this.title,
+      profile: this.profile,
+      cwd: this.cwd,
+      steps: this.steps,
+      toolCalls: this.toolCalls,
+      stepExtensions: this.stepExtensions,
+      changed: [...actions].map(([path, action]) => ({ path, action })),
+      read: this.readFiles.slice(),
+      recentTools: this.recentTools.slice(-6).map((tool) => ({ name: tool.name, ok: tool.ok })),
+      lastReply: this.lastReply,
+      partial: partial.trim(),
     };
   }
 
@@ -239,10 +315,27 @@ export class Thread {
   /** work 档：模型要工具就跑工具，把结果拼回去，直到它给出最终答复。 */
   private async runWithTools(signal: AbortSignal): Promise<string> {
     const wire = this.wireFromHistory();
-    const max = Math.max(1, Math.floor(this.hooks.maxSteps()));
+    let max = this.stepLimit > 0 ? this.stepLimit : Math.max(1, Math.floor(this.hooks.maxSteps()));
+    this.stepLimit = max;
+    const hardCap = Math.max(max, STEP_HARD_CAP);
     for (;;) {
       if (this.disposed) throw new ThreadError('canceled', '线程已停掉');
-      if (this.steps >= max) throw new ThreadError('steps', `工具调用超过 ${max} 步，还没做完`);
+      if (this.steps >= max) {
+        // 还有进展就自动放宽；放宽到硬上限仍做不完，才收尾失败。
+        if (this.stepExtensions < STEP_EXTEND_TIMES && max < hardCap && this.hasProgress()) {
+          max = Math.min(hardCap, Math.max(max + STEP_EXTEND_MIN, Math.ceil(max * 1.5)));
+          this.stepLimit = max;
+          this.stepExtensions++;
+          continue;
+        }
+        const partial = await this.wrapUp(wire, signal);
+        const changed = this.changedSummary();
+        throw new ThreadError(
+          'steps',
+          `工具调用超过 ${max} 步，还没做完（已用 ${this.steps} 步 / ${this.toolCalls} 次工具调用${changed ? `；${changed}` : ''}）`,
+          partial,
+        );
+      }
       this.steps++;
       // 每步现取：面板把线程降级后，下一次请求立刻不带工具。
       const tools = this.profile === 'work' ? this.hooks.toolSpecs(this.id) : [];
@@ -260,6 +353,29 @@ export class Thread {
           : { text: `线程已降级为只思考，${call.name} 没有执行。`, ok: false };
         wire.push({ role: 'tool', callId: call.id, name: call.name, text: result.text });
       }
+    }
+  }
+
+  /** 最近有没有真的做成过什么；只用来决定要不要自动放宽步数。 */
+  private hasProgress(): boolean {
+    return this.changedFiles.length > 0 || this.recentTools.some((tool) => tool.ok);
+  }
+
+  /** 给失败回报用的一句「已改哪些文件」。 */
+  private changedSummary(): string {
+    if (this.changedFiles.length === 0) return '';
+    const paths = [...new Set(this.changedFiles.map((file) => file.path))];
+    return `已改 ${paths.length} 个文件：${paths.slice(0, 8).join('、')}${paths.length > 8 ? ' 等' : ''}`;
+  }
+
+  /** 到硬上限前，先让模型拿现有结果写一版中间总结；失败也不影响原本的步骤超限回报。 */
+  private async wrapUp(wire: readonly AgentMessage[], signal: AbortSignal): Promise<string> {
+    if (this.disposed) return '';
+    try {
+      const turn = await this.hooks.turn(wire, [], signal, this.id);
+      return (turn.text ?? '').trim();
+    } catch {
+      return '';
     }
   }
 
@@ -282,6 +398,8 @@ export class Thread {
       result = { text: `工具 ${call.name} 出错：${detail}`, ok: false };
     }
     this.recordTool(call, call.arguments, result, Date.now() - started);
+    if (result.ok && result.changed) this.changedFiles.push({ ...result.changed, at: Date.now() });
+    if (result.ok && result.read && !this.readFiles.includes(result.read)) this.readFiles.push(result.read);
     return result;
   }
 
